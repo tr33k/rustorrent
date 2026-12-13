@@ -125,6 +125,6 @@ bookkeeping on the hot path and no timer for it.
 
 ## Where the speed comes from
 
-Measured, not assumed (see the README's performance section and `src/stats.rs` for the counters):
+Measured, not assumed (see [PERFORMANCE.md](PERFORMANCE.md) and `src/stats.rs` for the counters):
 adaptive request window; hashing and writing off the I/O task; uploads batched into one buffer; pooled piece buffers;
 O(1) picker updates; socket buffer sizes left to the caller. Things that did **not** help are not in the code.
