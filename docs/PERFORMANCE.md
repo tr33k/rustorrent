@@ -1,26 +1,31 @@
 # Performance
 
-[← README](../README.md)
+[README](../README.md)
 
-## Performance
+## Method
 
-Loopback, one seeder → one leecher, 128 MiB, RAM storage (no disk in the loop), SHA-1 verified, 8-core machine,
-`opt-level=3` + fat LTO. Median of ≥ 9 runs; the spread is wide on a desktop OS, so read ±15 %.
+One seeder and one leecher over loopback, 128 MiB, RAM storage (no disk), SHA-1 verification, an 8-core machine,
+`opt-level=3` with fat LTO. Each figure is the median of at least nine runs. Variation on a desktop system is about ±15%.
 
-| piece size | engine | raw TCP loopback (`examples/tcpceiling`, no torrent code) |
+## Results
+
+| Piece size | rustorrent | Raw TCP over loopback (`examples/tcpceiling`) |
 |---|---|---|
-| 256 KiB | ~1.0 GB/s | 1.2 – 2.3 GB/s depending on chunk size |
-| 16 KiB | ~0.57 GB/s | ~1.2 GB/s (16 KiB chunks) |
+| 256 KiB | about 1.0 GB/s | 1.2 to 2.3 GB/s, depending on chunk size |
+| 16 KiB | about 0.57 GB/s | about 1.2 GB/s |
 
-What this does and does not show: it measures protocol overhead, framing, hashing and scheduling cost in-process. It does
-**not** say anything about disks, real RTTs, lossy links or swarm behaviour, and it is a different thing from beating
-another client on the internet. Reproduce and compare your own before/after:
+These figures measure protocol, framing, hashing and scheduling overhead within one machine. They do not describe disk
+performance, real network latency or loss, or behaviour in a public swarm, and they are not a comparison with other
+clients.
+
+## Reproducing
 
 ```sh
-scripts/bench.sh                                   # median MB/s, both piece sizes
+scripts/bench.sh                                   # median MB/s for both piece sizes
 RUNS=21 scripts/bench.sh "128 256 1 32 4"
-DELAY_MS=20 BUF_KB=2048 cargo run --release --example loopback -- 128 256 1   # 40 ms RTT
+DELAY_MS=20 BUF_KB=2048 cargo run --release --example loopback -- 128 256 1   # 40 ms round trip
 cargo run --release --features stats --example loopback -- 128 256 1          # hot-path counters
 ```
 
-Socket buffer sizes are the caller's job (≈ 1 MiB gave tighter, higher throughput with deep windows; use more on long fat links).
+Socket buffer sizes are set by the caller. About 1 MiB gave the most consistent throughput in these tests; use more on
+long, fast links.

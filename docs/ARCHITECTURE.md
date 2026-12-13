@@ -1,6 +1,8 @@
 # Architecture
 
-How rustorrent is put together and why. Read the README first for what it does; this is for people changing it.
+[README](../README.md)
+
+The design of rustorrent, for people who want to change it.
 
 ## Module map
 
@@ -27,9 +29,12 @@ utp (one UDP socket, shared with dht) ─▶ engine   (a UtpStream is an AsyncRe
 | `peer` | **the session**: one task per connection | other torrents |
 | `tracker`, `dht`, `magnet`, `pex`, `ext` | discovery and the extension protocol | each other |
 | `utp` | BEP 29: the packet codec, one task per connection (windows, acks, retransmits, LEDBAT), the demultiplexer | BitTorrent. DHT datagrams (first byte `d`) are handed to the DHT through a channel |
+| `webseed`, `merkle` | downloading from web servers (BEP 19); v2 hash trees (BEP 52) | peers |
+| `lsd`, `proxy`, `ipfilter` | local peer discovery, SOCKS5, address blocklists | torrents |
+| `resume` | the record that lets a restart skip checking files | the network |
 | `engine` | listener, announce loops, dialing, add/remove/pause, stats | wire details |
 
-The layering rule: a module may depend on anything to its left in the first diagram, never to its right. `picker` and
+A module may depend on anything to its left in the first diagram, never to its right. `picker` and
 `disk` in particular can be driven by a test (or by someone else's networking) with no sockets.
 
 ## The session loop (`peer.rs`)
@@ -47,7 +52,7 @@ joins another session on a piece instead (endgame).
 **Receiving**: blocks go into the shared `Disk` piece buffer. The block that completes a piece hands the buffer to
 `spawn_blocking` (SHA-1, then write); the session keeps reading. The result comes back on a channel.
 
-## Ownership of a piece: the one subtle part
+## Piece ownership
 
 The picker tracks, per pending piece, how many sessions are working on it (`holders`).
 
@@ -81,25 +86,25 @@ stopped or failed torrents do not age. Idle resets whenever the upload counter m
 what `pause()` does (`paused = true`, `stop` signalled, which ends sessions and makes the tracker loop announce `stopped`) and
 records the `StopReason`; `State::Finished` is that record being set. `resume()` clears the record and both clocks.
 
-## The client's moving parts
+## The client
 
-`main.rs` owns one `App` (engine, per-torrent `Track`s, display state) and one loop: a 500 ms tick, typed commands, and
-finished background adds, all through `select!`. Everything that decides *what is printed* is a pure function so it can be
-tested without a terminal:
+`main.rs` parses options and runs one of two front ends.
 
-| module | does |
+The **interactive client** (`client.rs`) keeps a row for each torrent, redraws every 500 ms and reacts to single keys.
+Keys are read on a separate thread, one at a time, so the terminal is not left in raw mode on exit. `session.rs` stores
+one file per torrent and holds a lock so that only one client uses a folder. Input handling and drawing are tested without
+a terminal.
+
+The **command-line client** (`main.rs`) owns one `App` (engine, per-torrent `Track`s, display state) and one loop over a
+500 ms tick, typed commands and finished background additions.
+
+| Module | Responsibility |
 |---|---|
-| `cli` | flags, `--config` expansion, `Tuning` (settings laid over `EngineConfig`) |
-| `command` | one typed line -> `Cmd` (no side effects) |
-| `display` | dashboard lines, piece map, peer flags, JSON records, the repaint escape sequences, UI/colour choice |
-| `insight` | `diagnose(Observation) -> Vec<Insight>`, the rulebook |
-| `spark` | sparklines, bars, the smoothed rate |
-
-Once a second `App::sample` records speed history, runs the rulebook and (in JSON mode) writes the `stats` records. The
-dashboard is redrawn in place by moving the cursor up by the previous frame's height, so a permanent line (`finished`, a
-reply to a command) first wipes the frame and the next tick draws it again below. Standard input is read on a plain thread
-and forwarded over a channel; end of input does nothing. A magnet `add` is spawned so a slow metadata fetch never stops
-the display.
+| `cli` | Options, `--config` expansion, `Tuning` (settings applied over `EngineConfig`) |
+| `command` | One typed line to a `Cmd`, without side effects |
+| `display` | Dashboard lines, piece map, peer flags, JSON records, UI and colour choice |
+| `insight` | `diagnose(Observation) -> Vec<Insight>` |
+| `spark` | Sparklines, bars, smoothed rate |
 
 ## Limits
 
@@ -115,7 +120,7 @@ until the bucket recovers.
 computed by the *reader* from counter deltas, over at least one second (see `PeerLive::rates`), so there is no per-block
 bookkeeping on the hot path and no timer for it.
 
-## Concurrency rules of thumb
+## Concurrency rules
 
 * Never hold the picker lock across an `.await` or across disk I/O.
 * The only lock nesting is picker → disk buffers (releasing a piece and discarding its buffer happen together). The disk
@@ -123,8 +128,8 @@ bookkeeping on the hot path and no timer for it.
 * A session must unregister itself in `cleanup()`, which runs from `Drop`, so cancellation also cleans up.
 * Anything a *reader* (stats API, choker) needs from a session should be an atomic the session stores, not a lock.
 
-## Where the speed comes from
+## Performance
 
-Measured, not assumed (see [PERFORMANCE.md](PERFORMANCE.md) and `src/stats.rs` for the counters):
-adaptive request window; hashing and writing off the I/O task; uploads batched into one buffer; pooled piece buffers;
-O(1) picker updates; socket buffer sizes left to the caller. Things that did **not** help are not in the code.
+The measures that improved throughput are an adaptive request window, hashing and writing off the I/O task, uploads
+batched into one buffer, pooled piece buffers, constant-time picker updates and socket buffer sizes chosen by the caller.
+See [Performance](PERFORMANCE.md) and the counters in `src/stats.rs`.

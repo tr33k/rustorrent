@@ -1,10 +1,10 @@
 //! The client driven by key presses, with no terminal and nothing outside this machine.
-use super::{Added, Client, Mode};
+use super::{Added, Client, Meter, Mode};
 use crate::session::Session;
 use console::Key;
 use rustorrent::engine::{Engine, EngineConfig, State, UtpMode};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 const PLEN: usize = 32 * 1024;
@@ -206,4 +206,21 @@ async fn only_one_client_uses_a_home_at_a_time() {
     assert!(Session::open(&home.0).err().unwrap().contains("already running"));
     drop(first);
     assert!(Session::open(&home.0).is_ok());
+}
+
+#[test]
+fn a_bursty_transfer_shows_a_steady_speed() {
+    let mut m = Meter::default();
+    let start = Instant::now();
+    let (mut down, mut shown) = (0, Vec::new());
+    // every half second, in turn: a lot, nothing, a little (on average 1 MB/s)
+    for i in 0..60u64 {
+        down += [1_400_000, 0, 100_000][(i % 3) as usize];
+        m.record(start + Duration::from_millis(500 * i), down, down / 10);
+        if i >= 12 {
+            shown.push(m.rates().0);
+        }
+    }
+    assert!(shown.iter().all(|r| (850_000..=1_200_000).contains(r)), "{shown:?}");
+    assert_eq!(Meter::default().rates(), (0, 0));
 }

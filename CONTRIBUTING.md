@@ -1,53 +1,45 @@
 # Contributing
 
-Thanks for looking. This is a small, opinionated code base; the rules below keep it that way.
+Contributions are welcome. This guide describes what a change needs before it can be merged.
 
 ## Setup
 
 ```sh
-git clone <your fork> && cd rustorrent
-cargo test                 # everything should pass before you change anything
-scripts/check.sh           # fmt + clippy + tests (both feature sets) + docs + release build: what CI runs
+git clone <your fork>
+cd rustorrent
+cargo test
+scripts/check.sh   # formatting, lints, tests with and without default features, documentation, release build
 ```
 
-Needs `rustfmt` and `clippy` (`rustup component add rustfmt clippy`). `just` is optional: each recipe in the `justfile` is a
-plain cargo command. On Linux the HTTPS feature needs the OpenSSL headers (`libssl-dev`, `pkg-config`). On the
-`windows-gnu` toolchain without an assembler, `tokio` and `schannel` stay pinned in `Cargo.toml`; see the comments there.
+`rustfmt` and `clippy` are required (`rustup component add rustfmt clippy`). The `justfile` recipes are optional
+shortcuts. On Linux, the HTTPS feature needs the OpenSSL headers (`libssl-dev`, `pkg-config`).
 
-## The bar for a change
+## Requirements for a change
 
-1. **It has a test that fails without it.** Not "a test exists": one you have watched go red. For behaviour, prefer an
-   integration test with real engines or the scripted raw-wire peers in `tests/snub.rs` / `tests/endgame.rs`. They can go
-   quiet, hang up, corrupt blocks or answer one block per tick on command, which is how timing-dependent behaviour stays deterministic.
-2. **Break it on purpose.** Before you call a feature done, mutate the line your test is supposed to guard (flip a
-   condition, delete a call) and run the suite. If it stays green, the test is decoration. This has caught weak tests
-   here more than once, and twice it caught real bugs: released pieces never woke idle sessions, and a session
-   re-requested the piece it was still hashing. Say in the PR what you broke and which test caught it.
-3. **Speed claims come with numbers.** Hot-path changes get an interleaved A/B (`scripts/bench.sh` on both builds,
-   ≥ 9 runs each; this machine's noise is ±15 %). "Should be faster" is not a result. Report regressions even when you
-   think they are noise.
-4. **No `unsafe`** (it is forbidden in `Cargo.toml`), no new dependency without a reason in the PR, and nothing that
-   downloads or bundles crypto.
-5. **Docs move with code.** Behaviour users can observe goes in the README or the rustdoc; internals that someone
-   will trip over go in `docs/ARCHITECTURE.md`.
-6. **Warnings are errors**: `cargo clippy --all-targets -- -D warnings` is clean in both feature sets.
+1. **A test that fails without it.** Run it against the old code to confirm. Prefer integration tests with real engines
+   or the scripted peers in `tests/snub.rs` and `tests/endgame.rs`, which make timing-dependent behaviour deterministic.
+2. **Proof that the test guards the code.** Temporarily break the code it covers and confirm that the test fails. State
+   in the pull request what you changed and which test caught it.
+3. **Measurements for performance claims.** Compare builds with `scripts/bench.sh`, at least nine runs each, and report
+   regressions.
+4. **No `unsafe` code**, and no new dependency without a stated reason. Nothing that downloads or bundles cryptography.
+5. **Updated documentation.** User-visible behaviour belongs in the README, `docs/` or rustdoc; design constraints belong
+   in [Architecture](docs/ARCHITECTURE.md).
+6. **No warnings.** `cargo clippy --all-targets -- -D warnings` passes with and without default features.
 
 ## Style
 
-`cargo fmt` (config in `rustfmt.toml`, 120 columns). Comments say *why*; the code says what. Error values are
-specific (`PeerError::Protocol("have out of range")`), not strings built at the call site. A peer sending garbage is
-an error for that connection, never a panic.
-
-## Concurrency rules
-
-Read the last section of [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md): lock nesting, never holding the picker across
-I/O, and publishing session state through atomics for readers.
+- Format with `cargo fmt` (120 columns, see `rustfmt.toml`).
+- Comments explain why, not what.
+- Error values are specific, for example `PeerError::Protocol("have out of range")`.
+- Invalid input from a peer ends that connection; it never causes a panic.
+- Follow the [concurrency rules](docs/ARCHITECTURE.md#concurrency-rules).
 
 ## Reporting bugs
 
-Include: what you ran, what you expected, what happened, OS and toolchain, and `rustorrent --version`. A failing test
-beats a description. For anything that looks like a security problem, see [SECURITY.md](SECURITY.md) instead.
+Include the command you ran, what you expected, what happened, your operating system and toolchain, and
+`rustorrent --version`. A failing test is the best report. For security issues, follow [SECURITY.md](SECURITY.md).
 
-## Licence of contributions
+## Licence
 
-Dual-licensed under MIT OR Apache-2.0, like the project, with no additional terms (see the README).
+Contributions are dual-licensed under MIT or Apache-2.0, like the project, with no additional terms.

@@ -25,7 +25,7 @@ TRANSFER
                                suffix (1024-based): 500k, 2m, 1.5m
     -p, --port <PORT>          Port to accept connections on (default: 6881; 0 = any free port)
         --no-listen            Do not accept incoming connections
-        --peer <HOST:PORT>     Also connect to this peer (repeatable)
+        --peer <IP:PORT>       Also connect to this peer (repeatable)
         --ca-cert <FILE>       Also trust this certificate authority (PEM or DER) for https://
                                trackers, e.g. a private tracker's own CA (repeatable).
                                Certificates and host names are always verified.
@@ -119,7 +119,7 @@ While running, type commands on standard input; 'help' lists them
 Several torrents may be given; they share the speed limits.
 Without --seed the program exits once everything is downloaded.
 Exit status: 0 success, 1 failure, 2 bad usage. Ctrl-C (or SIGTERM/SIGHUP on Unix) stops
-cleanly with status 128+signal, telling trackers we left; a second signal quits at once; progress is kept on disk and a later run resumes after re-checking the files.";
+cleanly with status 128+signal, telling trackers we left; a second signal quits at once; progress is kept on disk and a later run resumes from it.";
 
 /// How the run is shown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

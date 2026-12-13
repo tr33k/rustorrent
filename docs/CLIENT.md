@@ -1,159 +1,224 @@
-# The command-line client
+# Client Reference
 
-[← README](../README.md)
+[README](../README.md) · [Wiki](https://github.com/tr33k/rustorrent/wiki)
 
-## The interactive client
+rustorrent runs in two ways: as an interactive client in a terminal, and as a command that downloads what it is given and
+exits.
 
-Run `rustorrent` in a terminal. Nothing needs setting up.
+## Contents
 
-| key | does |
+- [Interactive client](#interactive-client)
+- [Command line](#command-line)
+- [Options](#options)
+- [Configuration file](#configuration-file)
+- [Display modes](#display-modes)
+- [Runtime commands](#runtime-commands)
+- [JSON output](#json-output)
+- [Resume, proxy and IP filter](#resume-proxy-and-ip-filter)
+
+## Interactive client
+
+Run `rustorrent` without arguments in a terminal.
+
+| Key | Action |
 |---|---|
-| `a` or Enter | add: paste a magnet link, or type or drag in the path of a `.torrent`, then Enter (Esc cancels) |
-| `↑` `↓` or `k` `j` | select |
-| `p` or space | pause or resume; retries a torrent that failed |
-| `d` | remove: then `y` keeps the files, `f` deletes them |
-| `q` | quit |
+| `a` or Enter | Add a torrent: paste a magnet link, or type the path of a `.torrent` file, then press Enter. Esc cancels |
+| `↑` `↓` or `k` `j` | Select |
+| `p` or Space | Pause or resume; retry a torrent that failed |
+| `d` or Delete | Remove: then `y` keeps the files and `f` deletes them |
+| `q` | Quit |
 
-Downloads go to your Downloads folder (`-o` changes that) and keep seeding while the client is open. Torrents are
-remembered in `~/.rustorrent/session` (`RUSTORRENT_HOME` moves it). Options you always want go in
-`~/.rustorrent/config`, one per line, for example `down-limit = 2m`. Only one client runs per home folder.
+- Downloads are saved to the Downloads folder unless `-o` is given, and keep seeding while the client is open.
+- Speeds and time left are averaged over five seconds.
+- Torrents are remembered in `~/.rustorrent/session`. `RUSTORRENT_HOME` selects another folder.
+- One client can run per home folder.
 
-Piped, or with `--ui`, `--quiet` or `--no-input`, it behaves as a one-off command: download what it is given, then exit.
+The interactive client opens when input and output are terminals and none of `--ui` (other than `auto`), `--quiet` or
+`--no-input` is given.
 
-## Options
+## Command line
 
 ```text
 rustorrent [OPTIONS] <FILE.torrent | magnet:?...>...
-
-  -o, --output DIR                 where to save (default .)
-  -d, --down-limit N   -u, --up-limit N              total speed limits; N = bytes/s, k/m/g suffix, 0 = off
-      --peer-down-limit N  --peer-up-limit N         the same, per connection
-  -p, --port PORT | --no-listen    incoming peers (default 6881, 0 = any free port)
-      --peer IP:PORT               also dial this peer (repeatable)
-      --ca-cert FILE               trust this CA for https:// trackers (repeatable; adds to system roots)
-      --no-dht  --no-pex           switch those off
-      --no-ipv6                    IPv4 only: no IPv6 listener or DHT
-      --no-web-seeds               ignore the web servers a torrent lists
-      --no-utp  --utp-only         TCP only / uTP only (default: both; peers that only take UDP still work)
-      --list-files                 print a .torrent's numbered files and exit
-      --files LIST  --skip LIST    download only these / all but these (e.g. 1,3-5)
-      --first LIST                 fetch these files before the others
-      --sequential                 fetch pieces in order instead of rarest first
-      --lsd                        find peers on your own network (off by default)
-      --proxy <URL>                socks5://[user:password@]host:port for every connection
-      --ip-filter <FILE>           refuse peers listed in a blocklist
-      --no-resume                  check every file at start-up
-      --upnp                       ask the router to forward our ports (off by default)
-      --encryption MODE            off, allow (default), prefer, require
-      --seed                       keep seeding after completion, until interrupted
-      --seed-ratio R               stop after uploading R x the torrent's size (2, 1.5, ...)
-      --seed-time T                stop after seeding for T (30s, 45m, 12h, 2d, 1h30m)
-      --seed-idle T                stop after nothing was uploaded for T
-  -q, --quiet                      errors only
-      --ui auto|dash|plain|json    how to show it (see below)       --config FILE   read options from a file
 ```
-
-Exit status `0` all done, `1` something failed, `2` bad usage, `128 + n` when stopped by signal `n` (`130` Ctrl-C, `143` `SIGTERM`, `129` `SIGHUP`). Several torrents share the limits. Output errors (closed
-pipe) never stop a download. A stop signal (Ctrl-C and Ctrl-Break everywhere, plus `SIGTERM` and `SIGHUP` on Unix) stops cleanly: it prints the summary, tells each tracker we are leaving (`stopped`, at most 5 s), then exits;
-a second signal quits at once. Closing a Windows console window, logging off and shutting down are not covered: Windows ends the process the instant those handlers return, so there is no time to talk to trackers. Only verified pieces are ever kept, so the next run rechecks and resumes. The options above are the common ones; `--help` lists the rest (tuning, output, config) and
-[The client](#the-client) explains the displays, commands and JSON stream.
 
 ```sh
-rustorrent magnet:?xt=urn:btih:...                         # metadata from the swarm (DHT, tr=, x.pe=)
-rustorrent --list-files x.torrent                          # what is in it?
-rustorrent --files 2,4-6 --first 2 x.torrent               # only those, file 2 before the rest
-rustorrent --sequential -o ~/video x.torrent               # play it while it arrives
-rustorrent -d 2m --peer-down-limit 500k a.torrent b.torrent
-rustorrent --no-dht --no-pex --peer 10.0.0.5:51413 x.torrent    # a private, hand-fed swarm
-rustorrent --seed-ratio 2 --seed-time 48h x.torrent             # seed to 2.0 or two days, whichever comes first
-rustorrent --ca-cert myca.pem https://tracker.internal/...      # the tracker's own CA
+rustorrent --ui plain "magnet:?xt=urn:btih:..."                  # download a magnet link
+rustorrent --list-files x.torrent                                # show the files
+rustorrent --ui plain --files 2,4-6 --first 2 x.torrent          # selected files, file 2 first
+rustorrent --ui plain --sequential -o ~/video x.torrent          # in order, for playback
+rustorrent --ui plain -d 2m --peer-down-limit 500k a.torrent     # speed limits
+rustorrent --ui plain --seed-ratio 2 --seed-time 48h x.torrent   # seed until either rule is met
 ```
 
-## Restarting, proxies and blocklists
+Several torrents share the speed limits. Closed output pipes do not stop a download.
 
-**Fast resume.** A clean stop writes `.<info hash>.resume` beside the download. The next start trusts it if every file
-still has the same size and modification time, so nothing is hashed again. It is used once: after a crash or a kill,
-everything is checked. `--no-resume` always checks.
+### Exit status
 
-**`--proxy`.** Peers, HTTP(S) trackers and web seeds are reached through the SOCKS5 proxy, which also resolves their
-names. What cannot go through it is switched off: incoming connections, uTP, the DHT, UDP trackers, local discovery and
-UPnP. A magnet link therefore needs an HTTP(S) tracker. A password given on the command line is visible to other
-programs on this machine; the config file avoids that.
-
-**`--ip-filter`.** One entry per line: an address, `address/bits`, `from-to`, or a PeerGuardian or eMule blocklist
-line. The client does not start if a line cannot be read.
-
-## The client
-
-Three displays, chosen with `--ui` (or `--dash`, `--plain`, `--json`):
-
-| mode | what you get | when |
-|---|---|---|
-| `dash` | a live dashboard: progress, speed history sparklines, swarm health, piece map, peer table, diagnosis | `auto` picks it on a terminal that understands ANSI (Unix terminals; on Windows only Windows Terminal, ConEmu, VS Code or anything that sets `TERM`) |
-| `plain` | one rewritten status line on a terminal (a line every 5 s when piped) plus events as they happen: `added`, `finished`, `stopped seeding`, warnings | everything else |
-| `json` | one JSON object per line, nothing else on stdout | scripts, dashboards, `jq` |
-
-Colours follow `--no-color` and the `NO_COLOR` convention. `--width`, `--peers N` and `--map-rows N` shape the dashboard.
-
-**Reading the dashboard.** The peer table's `flag` column is six characters: `D` we are downloading from it, `d` we want
-data but it chokes us; `U` we are uploading to it, `u` it wants data and we choke it; `S` snubbed; `I`/`O` it connected to
-us / we dialled it; `P` uTP; `E` encrypted. The piece map draws the torrent in cells, each standing for a run of pieces: `█` all there, `▓` at
-least half, `▒` some, `░` none yet but being fetched, `·` nothing, `-` not wanted. `swarm copies` is *distributed copies*: the whole copies
-of the torrent that the **connected** peers hold between them, plus the fraction of pieces held one more time
-(3.40 = every piece has three holders and 40 % have a fourth). Below 1.00 some piece is currently nowhere to be had.
-The ETA uses a smoothed speed (so it does not jump) and shows `--` when nothing is arriving.
-
-**Diagnosis.** The lines under the dashboard come from [`src/insight.rs`](../src/insight.rs): a rulebook, not a model. Every rule looks at
-numbers the engine already reports and says what they mean and what to try. Thresholds are constants at the top of the file.
-
-| says | when |
+| Code | Meaning |
 |---|---|
-| no peers, and why | after 20 s with none: the tracker's error, "returned N peers but none connected" (firewall/NAT/VPN), 0 seeders, DHT empty (UDP blocked), or nowhere left to look |
-| all peers are choking us | 45 s in, every peer chokes us (notes a very low upload cap, since peers reward uploaders) |
-| every peer is snubbed | all of them stopped delivering after unchoking us |
-| no progress for Ns | 30 s without a new byte while peers are connected |
-| N pieces held by no connected peer | after 20 s, once peers have announced pieces; shows the copy count |
-| at its limit | the speed is within 10 % of the tightest configured cap |
-| endgame / one peer supplies N % / N fetched twice | endgame active; one peer ≥ 80 % of the speed with ≥ 3 peers; duplicates over 5 % of the traffic and over 1 MiB |
-| port probably unreachable | 150 s in, we listen, peers are connected, none ever connected to us |
-| seeding but nobody connected / nobody wants anything | seeding with no peers after 20 s; or nothing uploading because no connected peer wants anything we have |
+| 0 | Everything completed |
+| 1 | Something failed |
+| 2 | Wrong usage |
+| 128 + n | Stopped by signal n: 130 (Ctrl-C), 143 (`SIGTERM`), 129 (`SIGHUP`) |
 
-A warning is printed once when it appears (not once a second), and appears in the `json` stream as a `note` event.
+A stop signal (Ctrl-C and Ctrl-Break everywhere, `SIGTERM` and `SIGHUP` on Unix) stops cleanly: the client prints a
+summary, tells each tracker that it is leaving (at most 5 seconds) and exits. A second signal quits at once. Closing a
+Windows console window, logging off and shutting down are not covered, because Windows ends the process immediately.
 
-**Commands.** While it runs, type on standard input (or pipe them in): `help`, `status`, `pause [N|all]`, `resume [N|all]`,
-`down RATE|off`, `up RATE|off`, `peer-down RATE|off`, `peer-up RATE|off`, `add FILE|magnet:?...`, `peer IP:PORT`, `view N`,
-`peers N|off`, `map N|off`, `files`, `priority LIST skip|normal|high`, `sequential on|off`, `seed ratio|time|idle VALUE|off`, `seed on`, `seed off`, `quit`. `--no-input` turns this off.
-A `seed ...` rule typed while downloading also keeps the client running after completion.
+## Options
 
-**Config file.** `--config FILE` reads one `name` or `name = value` per line (the flag names without dashes, `#` comments,
-`torrent = x.torrent` adds an input). Command-line options come after the file and win.
+`rustorrent --help` lists every option, including engine tuning. The common ones:
 
-```text
-# ~/.config/rustorrent.conf
-output = /data/dl
+### Transfer
+
+| Option | Description |
+|---|---|
+| `-o`, `--output DIR` | Where to save |
+| `-d`, `--down-limit N`, `-u`, `--up-limit N` | Total speed limits in bytes per second, with `k`, `m` or `g`; `0` is unlimited |
+| `--peer-down-limit N`, `--peer-up-limit N` | The same, for each connection |
+
+### Network
+
+| Option | Description |
+|---|---|
+| `-p`, `--port PORT`, `--no-listen` | Incoming peers (default 6881; `0` picks a free port) |
+| `--peer IP:PORT` | Also connect to this peer (repeatable) |
+| `--no-dht`, `--no-pex`, `--no-web-seeds` | Disable a source of peers or data |
+| `--lsd` | Find peers on the local network |
+| `--no-utp`, `--utp-only`, `--no-ipv6` | Restrict transports |
+| `--upnp` | Ask the router to forward the ports |
+
+### Privacy and security
+
+| Option | Description |
+|---|---|
+| `--encryption MODE` | `off`, `allow` (default), `prefer` or `require` |
+| `--proxy URL` | `socks5://[user:password@]host:port` for every connection |
+| `--ip-filter FILE` | Refuse peers in a blocklist |
+| `--ca-cert FILE` | Also trust this certificate authority for HTTPS trackers (repeatable) |
+
+### Files
+
+| Option | Description |
+|---|---|
+| `--list-files` | Print the numbered files of a `.torrent` and exit |
+| `--files LIST`, `--skip LIST` | Download only these, or all but these (for example `1,3-5`) |
+| `--first LIST` | Fetch these files first |
+| `--sequential` | Fetch pieces in order |
+| `--no-resume` | Check every file at start-up |
+
+### Seeding
+
+| Option | Description |
+|---|---|
+| `--seed` | Keep seeding after completion |
+| `--seed-ratio R` | Stop after uploading R times the torrent's size |
+| `--seed-time T` | Stop after seeding for T (`30s`, `45m`, `12h`, `2d`, `1h30m`) |
+| `--seed-idle T` | Stop after nothing has been uploaded for T |
+
+## Configuration file
+
+`--config FILE` reads one `name` or `name = value` per line, using the option names without dashes. `#` starts a comment,
+and `torrent = x.torrent` adds an input. Command-line options come after the file and take precedence. In a terminal,
+`~/.rustorrent/config` is read automatically.
+
+```ini
+output = /data/downloads
 down-limit = 8m
 seed-ratio = 2
 no-dht
 peer = 10.0.0.5:51413
 ```
 
-**JSON events.** Every record has `t` (seconds since start) and `event`:
+## Display modes
 
-| event | fields |
+Outside the interactive client, `--ui` (or `--dash`, `--plain`, `--json`) selects the output.
+
+| Mode | Output | Chosen by `auto` |
+|---|---|---|
+| `dash` | Live dashboard: progress, speed history, swarm health, piece map, peer table, diagnosis | On a terminal that understands ANSI (on Windows: Windows Terminal, ConEmu, VS Code, or when `TERM` is set) |
+| `plain` | One status line, plus events as they happen | Otherwise |
+| `json` | One JSON object per line | Never |
+
+`--no-color` (or the `NO_COLOR` variable) removes colours. `--width`, `--peers N` and `--map-rows N` shape the dashboard.
+
+### Reading the dashboard
+
+The peer table's flag column has six positions:
+
+| Flag | Meaning |
+|---|---|
+| `D` / `d` | Downloading from the peer / we want data but it is choking us |
+| `U` / `u` | Uploading to the peer / it wants data and we are choking it |
+| `S` | Snubbed |
+| `I` / `O` | Incoming / outgoing connection |
+| `P` | uTP |
+| `E` | Encrypted |
+
+In the piece map each cell stands for a run of pieces: `█` complete, `▓` at least half, `▒` some, `░` being fetched,
+`·` nothing, `-` not wanted. *Swarm copies* is the number of whole copies held by connected peers, plus the fraction of
+pieces held one more time. Below 1.00, some piece is currently unavailable.
+
+### Diagnosis
+
+The messages below the dashboard come from a fixed set of rules in [`src/insight.rs`](../src/insight.rs).
+
+| Message | Condition |
+|---|---|
+| No peers, with a reason | None after 20 seconds: tracker error, peers returned but none connected, no seeders, or an empty DHT |
+| All peers are choking us | Every peer still chokes us after 45 seconds |
+| Every peer is snubbed | All stopped delivering after unchoking us |
+| No progress | No new data for 30 seconds while connected |
+| Pieces held by no peer | After 20 seconds, once peers have announced their pieces |
+| At its limit | Speed within 10% of a configured limit |
+| Endgame, dominant peer, duplicate data | Endgame active; one peer supplies 80% or more; over 5% fetched twice |
+| Port probably unreachable | No incoming connection after 150 seconds |
+| Seeding with nobody to serve | No peers, or none wants anything we have |
+
+Each warning is printed once when it appears, and as a `note` record in JSON mode.
+
+## Runtime commands
+
+Outside the interactive client, commands can be typed or piped on standard input. `--no-input` disables this.
+
+| Command | Action |
+|---|---|
+| `help`, `status`, `quit` | List commands, summarise, stop |
+| `pause [N\|all]`, `resume [N\|all]` | Stop or start torrents |
+| `down RATE\|off`, `up RATE\|off`, `peer-down RATE\|off`, `peer-up RATE\|off` | Change speed limits |
+| `add FILE\|magnet:?...`, `peer IP:PORT` | Add a torrent or a peer |
+| `view N`, `peers N\|off`, `map N\|off` | Change what the dashboard shows |
+| `files`, `priority LIST skip\|normal\|high`, `sequential on\|off` | Manage files |
+| `seed ratio\|time\|idle VALUE\|off`, `seed on`, `seed off` | Change seeding rules |
+
+## JSON output
+
+Every record has `t` (seconds since start) and `event`.
+
+| Event | Fields |
 |---|---|
 | `listening` | `port` |
 | `added` | `name`, `info_hash`, `bytes`, `pieces` |
-| `stats` | once a second per torrent: `state`, `pieces_have/total`, `bytes_done/total`, `torrent_size`, `downloaded`, `uploaded`, `download_rate`, `upload_rate`, `peers`, `peers_unchoked`, `peers_snubbed`, `share_ratio`, `copies`, `unavailable_pieces`, `endgame`, `wasted`, `eta_secs` (or `null`), `insights` |
-| `peer` | every 5 s per connected peer: `torrent`, `addr`, `client`, `flags`, rates, totals, `progress`, `in_flight` |
-| `note` | `torrent`, `level`, `text`: a warning, when it first appears |
-| `finished`, `stopped`, `error` | completion, a seeding rule firing (`reason`, `share_ratio`, `uploaded`, `seeding_secs`), a failed torrent |
-| `command` | the reply to something typed: `ok`, `message` |
-| `summary` | at exit, per torrent: totals, average and peak speed, peak peers, `wasted` |
+| `stats` | Once a second per torrent: `state`, `pieces_have`, `pieces_total`, `bytes_done`, `bytes_total`, `torrent_size`, `downloaded`, `uploaded`, `download_rate`, `upload_rate`, `peers`, `peers_unchoked`, `peers_snubbed`, `share_ratio`, `copies`, `unavailable_pieces`, `endgame`, `wasted`, `eta_secs`, `insights` |
+| `peer` | Every 5 seconds per peer: `torrent`, `addr`, `client`, `flags`, rates, totals, `progress`, `in_flight` |
+| `note` | `torrent`, `level`, `text` |
+| `finished`, `stopped`, `error` | Completion, a seeding rule being met, or a failure |
+| `command` | Reply to a command: `ok`, `message` |
+| `summary` | At exit: totals, average and peak speed, peak peers, `wasted` |
 
-`copies` and `unavailable_pieces` describe what *connected peers* hold, so on a seeding torrent they say how much of it
-the peers have, not whether it is complete.
+`copies` and `unavailable_pieces` describe what connected peers hold, not whether your own copy is complete.
 
-**Tuning.** Every engine and peer setting that matters has a flag (`--max-peers`, `--pipeline`, `--unchoke-slots`,
-`--snub-timeout`, `--no-endgame`, `--dht-bootstrap`, ... see `--help`); durations take `500ms`, `30s`, `45m`, `12h`, `2d`.
-Only a handful of internals are library-only: the DHT node id, the DHT's stored-hash cap and maintenance period, and the
-peer tick.
+## Resume, proxy and IP filter
+
+**Fast resume.** A clean stop writes `.<info hash>.resume` beside the download. The next start trusts it if every file
+still has the same size and modification time. It is used once: after a crash, every file is checked. `--no-resume`
+always checks.
+
+**Proxy.** With `--proxy`, peers, HTTP(S) trackers and web seeds are reached through the SOCKS5 proxy, which also resolves
+their names. What cannot go through it is disabled: incoming connections, uTP, the DHT, UDP trackers, local discovery and
+UPnP. A magnet link therefore needs an HTTP(S) tracker. A password on the command line is visible to other programs; use
+the configuration file instead.
+
+**IP filter.** One entry per line: an address, `address/bits`, `from-to`, or a PeerGuardian or eMule blocklist line. The
+client does not start if a line cannot be read.

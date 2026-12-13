@@ -6,11 +6,12 @@ use crate::display::{cell, fit};
 use crate::session::{clean, Id, Item, Session, Source};
 use console::{Key, Style, Term};
 use rustorrent::engine::{AddOptions, Engine, EngineConfig, State, TorrentHandle, TorrentStats};
+use std::collections::VecDeque;
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio::task::AbortHandle;
 
@@ -23,7 +24,36 @@ const WELCOME: [&str; 3] = [
 
 type Added = (Id, Result<TorrentHandle, String>);
 
+/// How far back a shown speed looks. Blocks arrive in bursts, so anything much shorter jumps about.
+const WINDOW: Duration = Duration::from_secs(5);
+
+/// Download and upload speed, averaged over [`WINDOW`], from the running byte counts.
+#[derive(Default)]
+struct Meter {
+    /// When, downloaded, uploaded.
+    seen: VecDeque<(Instant, u64, u64)>,
+}
+
+impl Meter {
+    fn record(&mut self, now: Instant, down: u64, up: u64) {
+        self.seen.push_back((now, down, up));
+        while self.seen.front().is_some_and(|s| now.duration_since(s.0) > WINDOW) {
+            self.seen.pop_front();
+        }
+    }
+
+    /// Bytes a second, down and up.
+    fn rates(&self) -> (u64, u64) {
+        let (Some(first), Some(last)) = (self.seen.front(), self.seen.back()) else { return (0, 0) };
+        // over less than a second the figure means little, so it is not scaled up from less
+        let span = last.0.duration_since(first.0).max(Duration::from_secs(1)).as_secs_f64();
+        let rate = |a: u64, b: u64| (b.saturating_sub(a) as f64 / span) as u64;
+        (rate(first.1, last.1), rate(first.2, last.2))
+    }
+}
+
 struct Row {
+    meter: Meter,
     item: Item,
     handle: Option<TorrentHandle>,
     /// The attempt to add it, while that runs (a magnet link can take a while).
@@ -176,7 +206,7 @@ impl Client {
     pub fn restore(&mut self) {
         let (items, bad) = self.session.load();
         for item in items {
-            self.rows.push(Row { item, handle: None, adding: None, error: None });
+            self.rows.push(Row { item, handle: None, adding: None, error: None, meter: Meter::default() });
             self.start(self.rows.len() - 1);
         }
         if bad > 0 {
@@ -216,7 +246,7 @@ impl Client {
                     return;
                 }
                 self.note = format!("added {}", item.name);
-                self.rows.push(Row { item, handle: None, adding: None, error: None });
+                self.rows.push(Row { item, handle: None, adding: None, error: None, meter: Meter::default() });
                 self.selected = self.rows.len() - 1;
                 self.save(self.selected);
                 self.start(self.selected);
@@ -324,6 +354,18 @@ impl Client {
         true
     }
 
+    /// Note how much each torrent has transferred, for the speeds. Called before drawing.
+    fn measure(&mut self, now: Instant) {
+        for row in &mut self.rows {
+            let Some(s) = row.handle.as_ref().map(TorrentHandle::stats) else { continue };
+            match s.state {
+                State::Downloading | State::Seeding => row.meter.record(now, s.downloaded, s.uploaded),
+                // stopped means stopped, at once
+                _ => row.meter = Meter::default(),
+            }
+        }
+    }
+
     fn paint(&self, text: String, style: Style) -> String {
         if self.color {
             style.force_styling(true).apply_to(text).to_string()
@@ -335,7 +377,15 @@ impl Client {
     /// The screen, as exactly `height` lines (more only if that is under 11) no wider than `width`.
     pub fn render(&self, width: usize, height: usize) -> Vec<String> {
         let w = width.saturating_sub(1);
-        let stats: Vec<Option<TorrentStats>> = self.rows.iter().map(|r| r.handle.as_ref().map(|h| h.stats())).collect();
+        let stats: Vec<Option<TorrentStats>> = self
+            .rows
+            .iter()
+            .map(|r| {
+                let mut s = r.handle.as_ref()?.stats();
+                (s.download_rate, s.upload_rate) = r.meter.rates();
+                Some(s)
+            })
+            .collect();
         let total = |f: fn(&TorrentStats) -> u64| stats.iter().flatten().map(f).sum::<u64>();
         let strong = Style::new().bold();
         let faint = Style::new().dim();
@@ -513,6 +563,7 @@ pub async fn run(o: Options, cfg: EngineConfig, mut stopper: crate::stop::Stoppe
     let (mut keys, go) = keyboard(term.clone());
     let mut tick = tokio::time::interval(Duration::from_millis(500));
     loop {
+        client.measure(Instant::now());
         draw(&term, &client);
         tokio::select! {
             _ = tick.tick() => {}
