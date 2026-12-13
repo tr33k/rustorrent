@@ -430,13 +430,12 @@ mod tests {
 /// The pieces a peer at `ip` may fetch from us while choked (BEP 6, "allowed fast"). Both ends can compute it;
 /// only the address's /24 counts, so changing address within a network earns nothing new.
 pub fn allowed_fast_set(ip: std::net::Ipv4Addr, info_hash: &[u8; 20], pieces: usize, k: usize) -> Vec<u32> {
-    use sha1::{Digest, Sha1};
     let k = k.min(pieces);
     let mut x = (u32::from(ip) & 0xffff_ff00).to_be_bytes().to_vec();
     x.extend_from_slice(info_hash);
     let mut set = Vec::with_capacity(k);
     while set.len() < k {
-        x = Sha1::digest(&x).to_vec();
+        x = crate::sha1_of(&[&x]).to_vec();
         for word in x.as_chunks::<4>().0 {
             let index = (u32::from_be_bytes(*word) as usize % pieces) as u32;
             if set.len() < k && !set.contains(&index) {

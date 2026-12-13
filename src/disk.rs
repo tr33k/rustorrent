@@ -3,7 +3,6 @@ use crate::merkle;
 use crate::metainfo::{Metainfo, PieceRoot};
 use crate::picker::Bitfield;
 use crate::storage::{Layout, Storage};
-use sha1::{Digest, Sha1};
 use std::collections::HashMap;
 use std::fmt;
 use std::io;
@@ -97,7 +96,7 @@ impl Expected {
     }
     fn matches(&self, i: usize, data: &[u8]) -> bool {
         match self {
-            Expected::V1(h) => Sha1::digest(data).as_slice() == &h[i * 20..i * 20 + 20],
+            Expected::V1(h) => crate::sha1_of(&[data]) == h[i * 20..i * 20 + 20],
             Expected::V2(p) => merkle::data_root(data, p[i].leaves as usize) == p[i].root,
         }
     }
@@ -278,6 +277,7 @@ impl<S: Storage> Disk<S> {
 mod tests {
     use super::*;
     use crate::storage::{FileStorage, MemStorage};
+    use sha1::{Digest, Sha1};
 
     /// Deterministic pseudo-random payload.
     fn payload(len: usize) -> Vec<u8> {

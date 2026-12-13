@@ -829,7 +829,13 @@ impl Conn {
                 }
                 () = self.link.wake.notified() => {}
                 () = tokio::time::sleep_until(wake_at) => self.on_timer().await?,
-                () = stopped(down) => return Err(io::ErrorKind::ConnectionAborted),
+                () = stopped(down) => {
+                    // the socket is closing: say so, or an idle peer only finds out when it times out
+                    if self.state == St::Open {
+                        self.transmit(Kind::Reset, self.seq_nr, &[]).await;
+                    }
+                    return Err(io::ErrorKind::ConnectionAborted);
+                }
             }
         }
     }

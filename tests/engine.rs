@@ -181,6 +181,10 @@ async fn pause_stops_traffic_and_resume_finishes() {
     l.pause();
     l.add_peer(seeder.listen_addr().unwrap()); // ignored while paused, but remembered
     tokio::time::sleep(Duration::from_millis(300)).await;
+    // a slow machine may still be checking the files, which is reported ahead of the pause
+    while l.stats().state == State::Checking {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     assert_eq!(l.stats().peers, 0);
     assert_eq!(l.stats().downloaded, 0);
     assert_eq!(l.stats().state, State::Paused);

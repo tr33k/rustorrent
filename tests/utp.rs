@@ -543,3 +543,25 @@ async fn explore() {
         got as f64 / secs / 1e6
     );
 }
+
+#[tokio::test]
+async fn shutting_down_a_socket_tells_an_idle_peer() {
+    let any = || "127.0.0.1:0".parse().unwrap();
+    let a = UtpSocket::bind(any(), UtpConfig::default(), 0).await.unwrap();
+    let b = Arc::new(UtpSocket::bind(any(), UtpConfig::default(), 0).await.unwrap());
+    let to = b.local_addr().unwrap();
+    let accept = tokio::spawn({
+        let b = b.clone();
+        async move { b.accept().await.unwrap().0 }
+    });
+    let mut out = a.connect(to, Duration::from_secs(5)).await.unwrap();
+    out.write_all(b"hello").await.unwrap();
+    let mut held = accept.await.unwrap();
+    let mut got = [0u8; 5];
+    held.read_exact(&mut got).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await; // let the acks settle: from here nothing is in flight
+    a.shutdown();
+    // the other side sends nothing, so only a goodbye from us can tell it
+    let r = tokio::time::timeout(Duration::from_secs(3), held.read(&mut got)).await;
+    assert!(matches!(r, Ok(Err(_) | Ok(0))), "the peer was never told: {r:?}");
+}

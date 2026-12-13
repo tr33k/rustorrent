@@ -5,7 +5,7 @@ set -uo pipefail
 log=$(mktemp)
 cargo test --no-fail-fast "$@" 2>&1 | tee "$log"
 status=$?
-if [ "$status" -ne 0 ]; then
+if [[ "$status" -ne 0 ]]; then
     # each failed test's output (a dozen lines of it), and anything cargo itself complained about
     summary=$(awk '
         /^---- / { keep = 12 }

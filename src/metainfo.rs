@@ -3,7 +3,6 @@ use crate::bencode::{self, Value};
 use crate::merkle::{self, Hash, LEAF};
 use crate::sha256::sha256;
 use core::fmt;
-use sha1::{Digest, Sha1};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
@@ -123,7 +122,7 @@ impl<'a> Metainfo<'a> {
         let info_hash_v2 = version2.then(|| sha256(info_bytes));
         let info_hash: [u8; 20] = match info_hash_v2 {
             Some(h) if only_v2 => h[..20].try_into().unwrap(),
-            _ => Sha1::digest(info_bytes).into(),
+            _ => crate::sha1_of(&[info_bytes]),
         };
 
         let (files, multi_file, total) =

@@ -14,7 +14,6 @@
 //! B -> A  E(VC, crypto_select, len(padD), padD), then the chosen stream
 //! ```
 
-use sha1::{Digest, Sha1};
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::io;
@@ -62,9 +61,7 @@ fn bad(what: &'static str) -> io::Error {
 }
 
 fn hash(parts: &[&[u8]]) -> [u8; 20] {
-    let mut h = Sha1::new();
-    parts.iter().for_each(|p| h.update(p));
-    h.finalize().into()
+    crate::sha1_of(parts)
 }
 
 /// Unpredictable enough for padding and obfuscation keys: hashes whose keys the standard library

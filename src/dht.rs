@@ -4,7 +4,6 @@
 //! own routing table. Node ids are not bound to IP addresses (BEP 42 is not implemented), so the table can be
 //! poisoned by a determined attacker.
 use crate::bencode::{self, Value};
-use sha1::{Digest, Sha1};
 use std::collections::HashMap;
 use std::fmt;
 use std::io;
@@ -102,15 +101,15 @@ pub fn random_20() -> [u8; 20] {
     use std::collections::hash_map::RandomState;
     use std::hash::{BuildHasher, Hasher};
     static CTR: AtomicU64 = AtomicU64::new(0);
-    let mut h = Sha1::new();
+    let mut seed = Vec::with_capacity(48);
     for _ in 0..4 {
         let mut s = RandomState::new().build_hasher();
         s.write_u64(CTR.fetch_add(1, Ordering::Relaxed));
-        h.update(s.finish().to_le_bytes());
+        seed.extend_from_slice(&s.finish().to_le_bytes());
     }
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-    h.update(nanos.to_le_bytes());
-    h.finalize().into()
+    seed.extend_from_slice(&nanos.to_le_bytes());
+    crate::sha1_of(&[&seed])
 }
 
 fn xor(a: &NodeId, b: &NodeId) -> NodeId {
@@ -374,13 +373,11 @@ struct Lookup {
 }
 
 fn token_for(secret: &[u8; 20], ip: &IpAddr) -> [u8; 8] {
-    let mut h = Sha1::new();
-    h.update(secret);
-    match ip {
-        IpAddr::V4(v) => h.update(v.octets()),
-        IpAddr::V6(v) => h.update(v.octets()),
-    }
-    h.finalize()[..8].try_into().unwrap()
+    let hash = match ip {
+        IpAddr::V4(v) => crate::sha1_of(&[secret, &v.octets()]),
+        IpAddr::V6(v) => crate::sha1_of(&[secret, &v.octets()]),
+    };
+    hash[..8].try_into().unwrap()
 }
 
 impl Dht {

@@ -5,7 +5,6 @@ use crate::merkle::{self, Hash};
 use crate::sha256::sha256;
 use crate::wire::HashSpec;
 use crate::wire::{Handshake, Message};
-use sha1::{Digest, Sha1};
 use std::collections::HashMap;
 use std::fmt;
 use std::io;
@@ -199,7 +198,7 @@ pub(crate) struct Fetched {
 fn is_info(info: &[u8], info_hash: &[u8; 20], full: Option<&Hash>) -> bool {
     match full {
         Some(full) if info_hash[..] == full[..20] => sha256(info) == *full,
-        _ => Sha1::digest(info).as_slice() == info_hash || sha256(info)[..20] == info_hash[..],
+        _ => crate::sha1_of(&[info]) == *info_hash || sha256(info)[..20] == info_hash[..],
     }
 }
 

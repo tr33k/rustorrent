@@ -77,3 +77,14 @@ pub mod wire;
 pub(crate) fn printable(c: char) -> bool {
     !(c.is_control() || matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
 }
+
+/// SHA-1 of the parts in order, for the places where BitTorrent prescribes it: v1 info and piece hashes (BEP 3), DHT
+/// tokens (BEP 5), the allowed-fast set (BEP 6) and encryption keys (MSE). Another algorithm would not interoperate;
+/// v2 torrents use SHA-256.
+#[doc(hidden)]
+pub fn sha1_of(parts: &[&[u8]]) -> [u8; 20] {
+    use sha1::{Digest, Sha1};
+    let mut h = Sha1::new(); // NOSONAR: the protocol requires SHA-1
+    parts.iter().for_each(|p| h.update(p));
+    h.finalize().into()
+}

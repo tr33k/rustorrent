@@ -1,6 +1,5 @@
 //! Seeder -> leecher over real TCP sockets on loopback.
 //! Run: cargo run --release --example loopback [MiB] [piece_KiB] [leechers]
-use sha1::{Digest, Sha1};
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
@@ -82,7 +81,7 @@ async fn main() {
         .collect();
     let mut hashes = Vec::new();
     for c in data.chunks(piece) {
-        hashes.extend_from_slice(&Sha1::digest(c));
+        hashes.extend_from_slice(&rustorrent::sha1_of(&[c]));
     }
     let mut info =
         format!("d6:lengthi{size}e4:name4:blob12:piece lengthi{piece}e6:pieces{}:", hashes.len()).into_bytes();

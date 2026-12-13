@@ -6,4 +6,5 @@ Test-only TLS fixtures for tests/https.rs. The keys here protect nothing: they w
 - `untrusted.p12` - valid for `localhost` but signed by `rogue-ca.pem`, which the tests do not trust
 - `expired.p12` - signed by `ca.pem`, valid for `localhost`, but expired in January 2020
 
-PKCS#12 password for all of them: `test`. Valid for 100 years, except `expired.p12`.
+PKCS#12 password for all of them: `test`. Valid until 2119, except `expired.p12`.
+Regenerate them with `make_certs.sh`.

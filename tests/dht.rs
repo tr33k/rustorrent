@@ -210,8 +210,12 @@ async fn garbage_and_spoofed_packets_do_not_hurt_the_node() {
     let r = c.ask(&ping()).await.expect("node must survive a burst of junk");
     assert_eq!(bencode::decode(&r).unwrap().get(b"y").unwrap().as_bytes(), Some(&b"r"[..]));
     // oversized datagrams, one at a time (together they would simply overflow the OS socket buffer)
-    for big in [vec![b'd'; 60_000], [b"l".repeat(5000), b"e".repeat(5000)].concat(), vec![0u8; 20_000]] {
-        c.send(&big).await;
+    let deep = [b"l".repeat(4500), b"e".repeat(4500)].concat();
+    for big in [vec![b'd'; 60_000], deep, vec![0u8; 20_000]] {
+        // macOS refuses to send datagrams over 9216 bytes: then the node cannot be sent one either
+        if c.s.send_to(&big, c.to).await.is_err() {
+            continue;
+        }
         let r = c.ask(&ping()).await.expect("node must survive an oversized datagram");
         assert_eq!(bencode::decode(&r).unwrap().get(b"y").unwrap().as_bytes(), Some(&b"r"[..]));
     }
