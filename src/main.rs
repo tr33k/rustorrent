@@ -3,11 +3,9 @@
 //! [`Engine`](rustorrent::engine::Engine) driven from here.
 
 mod cli;
-mod client;
 mod command;
 mod display;
 mod insight;
-mod session;
 mod spark;
 mod stop;
 
@@ -29,7 +27,7 @@ use std::cell::Cell;
 use std::collections::HashSet;
 use std::io::{IsTerminal, Write};
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::unbounded_channel;
@@ -44,11 +42,17 @@ fn eline(s: &str) {
     let _ = writeln!(std::io::stderr(), "{s}");
 }
 
+/// Where the standing options live: `$RUSTORRENT_HOME`, or `.rustorrent` in the home folder.
+fn home() -> Option<PathBuf> {
+    let set = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+    set("RUSTORRENT_HOME").or_else(|| set("HOME").or_else(|| set("USERPROFILE")).map(|h| h.join(".rustorrent")))
+}
+
 fn main() -> ExitCode {
     let terminals = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     let mut given: Vec<String> = std::env::args().skip(1).collect();
     // at a terminal, ~/.rustorrent/config holds the options one would otherwise type every time
-    let config = session::home().map(|h| h.join("config")).filter(|c| terminals && c.is_file());
+    let config = home().map(|h| h.join("config")).filter(|c| terminals && c.is_file());
     if let Some(c) = config.as_ref().and_then(|c| c.to_str()) {
         given.splice(0..0, ["--config".to_string(), c.to_string()]);
     }
@@ -82,13 +86,12 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let interactive = terminals && opts.ui == Ui::Auto && !opts.quiet && !opts.no_input;
-    if !interactive && opts.inputs.is_empty() {
+    if opts.inputs.is_empty() {
         eline("rustorrent: no torrent given\nTry 'rustorrent --help'.");
         return ExitCode::from(2);
     }
-    let code = rt.block_on(run(opts, interactive));
-    // a thread may still be waiting for a key or a line: do not wait for it
+    let code = rt.block_on(run(opts));
+    // a thread may still be waiting for a line: do not wait for it
     rt.shutdown_background();
     code
 }
@@ -765,7 +768,7 @@ impl App {
 
 // ------------------------------------------------------------------ the run
 
-async fn run(o: Options, interactive: bool) -> ExitCode {
+async fn run(o: Options) -> ExitCode {
     let env = |k: &str| std::env::var(k).ok();
     let is_tty = std::io::stdout().is_terminal();
     let ui = display::resolve_ui(o.ui, is_tty, cfg!(windows), &env);
@@ -834,9 +837,6 @@ async fn run(o: Options, interactive: bool) -> ExitCode {
         ..EngineConfig::default()
     };
     o.tune.apply(&mut cfg);
-    if interactive {
-        return client::run(o, cfg, stopper).await;
-    }
     let engine = match Engine::start(cfg).await {
         Ok(e) => e,
         Err(e) => {

@@ -88,15 +88,8 @@ records the `StopReason`; `State::Finished` is that record being set. `resume()`
 
 ## The client
 
-`main.rs` parses options and runs one of two front ends.
-
-The **interactive client** (`client.rs`) keeps a row for each torrent, redraws every 500 ms and reacts to single keys.
-Keys are read on a separate thread, one at a time, so the terminal is not left in raw mode on exit. `session.rs` stores
-one file per torrent and holds a lock so that only one client uses a folder. Input handling and drawing are tested without
-a terminal.
-
-The **command-line client** (`main.rs`) owns one `App` (engine, per-torrent `Track`s, display state) and one loop over a
-500 ms tick, typed commands and finished background additions.
+`main.rs` owns one `App` (engine, per-torrent `Track`s, display state) and one loop over a 500 ms tick, typed commands
+and finished background additions.
 
 | Module | Responsibility |
 |---|---|

@@ -139,7 +139,7 @@ async fn downloads_a_torrent_from_a_peer_and_exits() {
     let peer = seed.listen_addr().unwrap().to_string();
     let o = tokio::task::spawn_blocking({
         let (tf, dl) = (tf.clone(), dl.clone());
-        move || run(&["--no-listen", "--no-dht", "--peer", &peer, "-o", p(&dl), p(&tf)], 30)
+        move || run(&["--no-seed", "--no-listen", "--no-dht", "--peer", &peer, "-o", p(&dl), p(&tf)], 30)
     })
     .await
     .unwrap();
@@ -159,7 +159,7 @@ async fn quiet_mode_prints_nothing_on_success() {
     let peer = seed.listen_addr().unwrap().to_string();
     let o = tokio::task::spawn_blocking({
         let (tf, d) = (tf.clone(), dd.0.clone());
-        move || run(&["-q", "--no-listen", "--no-dht", "--peer", &peer, "-o", p(&d), p(&tf)], 30)
+        move || run(&["-q", "--no-seed", "--no-listen", "--no-dht", "--peer", &peer, "-o", p(&d), p(&tf)], 30)
     })
     .await
     .unwrap();
@@ -178,7 +178,7 @@ async fn an_existing_complete_download_is_recognised_without_a_peer() {
     std::fs::write(&tf, &t).unwrap();
     let o = tokio::task::spawn_blocking({
         let (tf, d) = (tf.clone(), dd.0.clone());
-        move || run(&["--no-listen", "--no-dht", "-o", p(&d), p(&tf)], 20)
+        move || run(&["--no-seed", "--no-listen", "--no-dht", "-o", p(&d), p(&tf)], 20)
     })
     .await
     .unwrap();
@@ -201,7 +201,7 @@ async fn a_damaged_file_is_repaired_on_resume() {
     let peer = seed.listen_addr().unwrap().to_string();
     let o = tokio::task::spawn_blocking({
         let (tf, d) = (tf.clone(), dd.0.clone());
-        move || run(&["--no-listen", "--no-dht", "--peer", &peer, "-o", p(&d), p(&tf)], 30)
+        move || run(&["--no-seed", "--no-listen", "--no-dht", "--peer", &peer, "-o", p(&d), p(&tf)], 30)
     })
     .await
     .unwrap();
@@ -220,7 +220,7 @@ async fn the_download_limit_is_honoured() {
     let t0 = Instant::now();
     let o = tokio::task::spawn_blocking({
         let (tf, d) = (tf.clone(), dd.0.clone());
-        move || run(&["-d", "200k", "--no-listen", "--no-dht", "--peer", &peer, "-o", p(&d), p(&tf)], 60)
+        move || run(&["-d", "200k", "--no-seed", "--no-listen", "--no-dht", "--peer", &peer, "-o", p(&d), p(&tf)], 60)
     })
     .await
     .unwrap();
@@ -297,7 +297,7 @@ async fn a_failed_torrent_among_good_ones_gives_a_failure_status_but_finishes_th
     let peer = seed.listen_addr().unwrap().to_string();
     let o = tokio::task::spawn_blocking({
         let (g, b, d) = (good.clone(), bad.clone(), dd.0.clone());
-        move || run(&["--no-listen", "--no-dht", "--peer", &peer, "-o", p(&d), p(&b), p(&g)], 30)
+        move || run(&["--no-seed", "--no-listen", "--no-dht", "--peer", &peer, "-o", p(&d), p(&b), p(&g)], 30)
     })
     .await
     .unwrap();
@@ -322,7 +322,7 @@ async fn a_peer_that_is_not_up_yet_is_retried() {
     let peer = format!("127.0.0.1:{port}");
     let mut child = tokio::task::spawn_blocking({
         let (tf, d) = (tf.clone(), dd.0.clone());
-        move || spawn(&["--no-listen", "--no-dht", "--peer", &peer, "-o", p(&d), p(&tf)])
+        move || spawn(&["--no-seed", "--no-listen", "--no-dht", "--peer", &peer, "-o", p(&d), p(&tf)])
     })
     .await
     .unwrap();
@@ -356,6 +356,21 @@ async fn a_peer_that_is_not_up_yet_is_retried() {
 }
 
 #[test]
+fn a_finished_download_goes_on_seeding_without_being_asked() {
+    let (cd, tf) = seeding_setup("s0", "dflt.bin");
+    let mut c = spawn_with_stdin(&["--plain", "--no-dht", "-p", "0", "-o", p(&cd.0), p(&tf)]);
+    std::thread::sleep(Duration::from_secs(3));
+    let alive = c.try_wait().unwrap().is_none();
+    {
+        use std::io::Write;
+        let _ = writeln!(c.stdin.take().unwrap(), "quit");
+    }
+    let o = wait(c, 30);
+    assert!(alive, "it must not exit when the download is complete:\n{}", out(&o));
+    assert!(o.status.success(), "{}", err(&o));
+}
+
+#[test]
 fn seed_time_ends_the_run_by_itself_after_that_long() {
     let cd = Tmp::new("t2");
     let data = content(200_000);
@@ -379,7 +394,7 @@ fn no_seed_option_means_the_run_ends_when_the_download_does() {
     std::fs::write(cd.join("plain.bin"), &data).unwrap();
     let tf = cd.join("plain.torrent");
     std::fs::write(&tf, &t).unwrap();
-    let o = run(&["--no-dht", "-p", "0", "-o", p(&cd.0), p(&tf)], 30);
+    let o = run(&["--no-seed", "--no-dht", "-p", "0", "-o", p(&cd.0), p(&tf)], 30);
     assert!(o.status.success());
     assert!(!out(&o).contains("stopped seeding"), "{}", out(&o));
 }
@@ -834,6 +849,7 @@ async fn a_download_works_with_a_pile_of_tuning_flags_set() {
         move || {
             run(
                 &[
+                    "--no-seed",
                     "--no-listen",
                     "--no-dht",
                     "--no-pex",
@@ -911,10 +927,22 @@ async fn a_tuning_flag_really_changes_behaviour_not_just_parsing() {
     let peer = seed.listen_addr().unwrap().to_string();
     let go = |dir: &str, extra: &[&str]| {
         let dl = dd.join(dir);
-        let mut a: Vec<String> =
-            ["--no-listen", "--no-dht", "--no-pex", "--json", "-d", "150k", "--peer", &peer, "-o", p(&dl), p(&tf)]
-                .map(String::from)
-                .to_vec();
+        let mut a: Vec<String> = [
+            "--no-seed",
+            "--no-listen",
+            "--no-dht",
+            "--no-pex",
+            "--json",
+            "-d",
+            "150k",
+            "--peer",
+            &peer,
+            "-o",
+            p(&dl),
+            p(&tf),
+        ]
+        .map(String::from)
+        .to_vec();
         a.extend(extra.iter().map(ToString::to_string));
         tokio::task::spawn_blocking(move || {
             let a: Vec<&str> = a.iter().map(String::as_str).collect();
@@ -970,6 +998,7 @@ async fn the_transport_flags_decide_which_protocol_carries_the_download() {
         let peer = seed.listen_addr().unwrap().to_string();
         let dl = dd.join("dl");
         let args: Vec<String> = [
+            "--no-seed",
             "--no-listen",
             "--no-dht",
             "--no-pex",
@@ -1044,7 +1073,17 @@ async fn the_down_command_really_throttles_a_running_download() {
     let o = tokio::task::spawn_blocking({
         let (tf, d) = (tf.clone(), dd.0.clone());
         move || {
-            let mut c = spawn_with_stdin(&["--no-listen", "--no-dht", "--plain", "--peer", &peer, "-o", p(&d), p(&tf)]);
+            let mut c = spawn_with_stdin(&[
+                "--no-seed",
+                "--no-listen",
+                "--no-dht",
+                "--plain",
+                "--peer",
+                &peer,
+                "-o",
+                p(&d),
+                p(&tf),
+            ]);
             let mut si = c.stdin.take().unwrap();
             writeln!(si, "down 200k").unwrap(); // typed, not a flag
             let o = wait(c, 60);
@@ -1073,6 +1112,7 @@ async fn pause_stops_a_download_and_resume_lets_it_finish() {
     // all the waiting happens on a blocking thread: the seeder lives on this test's runtime and must keep running
     let (ok, text) = tokio::task::spawn_blocking(move || {
         let mut c = spawn_with_stdin(&[
+            "--no-seed",
             "--no-listen",
             "--no-dht",
             "--plain",
@@ -1114,7 +1154,7 @@ async fn pause_stops_a_download_and_resume_lets_it_finish() {
         );
         writeln!(si, "resume").unwrap();
         let finished = until_said(&said, "finished pz.bin", 60);
-        let _ = writeln!(si, "quit"); // it may already have exited by itself: no --seed, so it ends with the download
+        let _ = writeln!(si, "quit"); // it may already have exited by itself: with --no-seed it ends with the download
         let st = reaper.0.wait().unwrap();
         let text = said.lock().unwrap().clone();
         (finished && st.success(), text)
@@ -1236,9 +1276,10 @@ async fn a_rule_typed_during_the_download_keeps_the_client_seeding_until_the_rul
     std::fs::write(&tf, &t).unwrap();
     let peer = seed.listen_addr().unwrap().to_string();
     let d = dd.0.clone();
-    // no --seed and no rule on the command line: left alone, this would exit as soon as the download ends
+    // --no-seed and no rule on the command line: left alone, this would exit as soon as the download ends
     let (ok, took_after_finish, text) = tokio::task::spawn_blocking(move || {
         let mut c = spawn_with_stdin(&[
+            "--no-seed",
             "--no-listen",
             "--no-dht",
             "--plain",
@@ -1287,7 +1328,17 @@ async fn the_peer_down_command_throttles_each_peer() {
     let (tf2, d) = (tf.clone(), dd.0.clone());
     let (o, took) = tokio::task::spawn_blocking(move || {
         let t0 = Instant::now();
-        let mut c = spawn_with_stdin(&["--no-listen", "--no-dht", "--plain", "--peer", &peer, "-o", p(&d), p(&tf2)]);
+        let mut c = spawn_with_stdin(&[
+            "--no-seed",
+            "--no-listen",
+            "--no-dht",
+            "--plain",
+            "--peer",
+            &peer,
+            "-o",
+            p(&d),
+            p(&tf2),
+        ]);
         writeln!(c.stdin.take().unwrap(), "peer-down 200k").unwrap();
         let o = wait(c, 60);
         (o, t0.elapsed())
@@ -1466,7 +1517,7 @@ async fn files_can_be_listed_and_chosen() {
     assert!(!out_dir.join("set").exists(), "listing must not create anything");
 
     let peer = engine.listen_addr().unwrap().to_string();
-    let common = ["--no-listen", "--no-dht", "--plain", "--peer", &peer, "-o", p(&out_dir.0)];
+    let common = ["--no-seed", "--no-listen", "--no-dht", "--plain", "--peer", &peer, "-o", p(&out_dir.0)];
     let args: Vec<&str> = common.iter().copied().chain(["--files", "1", "--sequential", p(&file)]).collect();
     let o = run(&args, 30);
     assert!(o.status.success(), "{}\n{}", out(&o), err(&o));

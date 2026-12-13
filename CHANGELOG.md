@@ -6,9 +6,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); version
 ## [Unreleased]
 
 ### Added
-- **Interactive client**, opened by `rustorrent` in a terminal: a list of torrents driven by single keys, remembered
-  between runs, saving to the Downloads folder, with options in `~/.rustorrent/config`. Adds the `console` dependency
-  (and `encode_unicode` on Windows). Scripts and pipes behave as before.
+- `~/.rustorrent/config` is read when run in a terminal.
 - **Fast resume:** a clean stop is recorded and the next start skips the full check. `EngineConfig::fast_resume`; on in
   the client (`--no-resume` disables it).
 - **SOCKS5 proxy:** `EngineConfig::proxy`, `TlsConfig::proxy`, `rustorrent::proxy`, `--proxy`.
@@ -55,7 +53,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); version
 ### Changed
 - **Breaking:** new fields on `EngineConfig`, `TlsConfig`, `Metainfo`, `FileEntry`, `Magnet`, `FileSpan` and `Layout`,
   and new `wire::Message` variants.
-- Speeds in the interactive client are averaged over five seconds.
+- **Breaking:** a completed download now keeps seeding. `--no-seed` restores exiting on completion.
 
 ### Fixed
 - With no port specified, the engine could run without uTP when the chosen TCP port was not free for UDP.

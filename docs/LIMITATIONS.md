@@ -4,7 +4,7 @@
 
 ## Client
 
-- The interactive client cannot select individual files or change speed limits while open. Use command-line options.
+- The list of torrents is not remembered between runs. Give the same torrents again to resume them.
 - A torrent added from a magnet link fetches its metadata from peers again after a restart.
 
 ## Protocol and transport

@@ -7,19 +7,19 @@ A BitTorrent client and library written in Rust.
 ![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)
 
 rustorrent is an implementation of the BitTorrent protocol built on [Tokio](https://tokio.rs). It provides an
-interactive terminal client and an embeddable engine, contains no `unsafe` code, and does not wrap libtorrent.
+command-line client with a live dashboard and an embeddable engine, contains no `unsafe` code, and does not wrap libtorrent.
 
 The project is pre-1.0: the API may change between releases. See [Limitations](docs/LIMITATIONS.md).
 
 ## Features
 
-- **Terminal client** driven by single keys, with torrents and progress remembered between runs
+- **Live dashboard:** speeds, piece map, peers and an explanation when a download is slow or stuck
 - **BitTorrent v1 and v2**, magnet links, DHT, peer exchange, web seeds and local peer discovery
 - **TCP and uTP** transports over IPv4 and IPv6, with optional protocol encryption
 - **Privacy controls:** SOCKS5 proxy and IP blocklists
 - **Bandwidth and seeding rules:** global and per-peer limits; stop by ratio, time or inactivity
 - **Selective and sequential downloading**
-- **Scriptable:** non-interactive mode with JSON output
+- **Scriptable:** plain and JSON output, and commands on standard input
 
 ## Installation
 
@@ -33,33 +33,22 @@ It is tested in CI on Linux, macOS and Windows.
 
 ## Usage
 
-### Interactive client
-
 ```sh
-rustorrent
+rustorrent file.torrent
+rustorrent "magnet:?xt=urn:btih:..."
 ```
 
-| Key | Action |
-|---|---|
-| `a` | Add a magnet link or `.torrent` file |
-| `↑` `↓` | Select a torrent |
-| `p` | Pause or resume |
-| `d` | Remove, keeping or deleting the files |
-| `q` | Quit |
-
-Downloads are saved to your Downloads folder. Options you always want can be set in `~/.rustorrent/config`:
+On a terminal this shows the dashboard. A download that completes keeps seeding until you press Ctrl-C; `--no-seed`
+exits instead. Options you always want can be set in `~/.rustorrent/config`:
 
 ```ini
+output = /data/downloads
 down-limit = 5m
 encryption = require
 ```
 
-### Command line
-
-When output is piped, or with `--ui`, `--quiet` or `--no-input`, rustorrent downloads what it is given and exits.
-
 ```sh
-rustorrent --ui plain -o downloads file.torrent    # download, then exit
+rustorrent --no-seed -o downloads file.torrent     # download, then exit
 rustorrent --list-files file.torrent               # show the contents of a torrent
 rustorrent --files 2,4-6 file.torrent              # download selected files
 rustorrent --proxy socks5://host:1080 file.torrent # connect through a proxy

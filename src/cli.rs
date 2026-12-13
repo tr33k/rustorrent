@@ -7,16 +7,13 @@ pub const HELP: &str = "\
 rustorrent - a BitTorrent client
 
 USAGE:
-    rustorrent                        open the client; torrents are remembered between runs
     rustorrent [OPTIONS] <FILE.torrent | magnet:?...>...
 
-In a terminal you get the interactive client: a adds, p pauses, d removes, q quits. Piped, or with
---ui, --quiet or --no-input, it downloads what it is given and exits. Options you always want can go
-in ~/.rustorrent/config, one per line.
+A download that completes keeps seeding until you press Ctrl-C. Options you always want can go in
+~/.rustorrent/config, one per line.
 
 TRANSFER
-    -o, --output <DIR>         Where to save downloads (default: current directory; the
-                               interactive client uses your Downloads folder)
+    -o, --output <DIR>         Where to save downloads (default: current directory)
     -d, --down-limit <N>       Total download speed limit; 0 = unlimited
     -u, --up-limit <N>         Total upload speed limit; 0 = unlimited
         --peer-down-limit <N>  Download speed limit for each single peer; 0 = unlimited
@@ -64,11 +61,12 @@ FILES
                                --files, --skip and --first need a single torrent or magnet link.
 
 SEEDING
-        --seed                 Keep seeding after the download completes, until interrupted
+        --seed                 Keep seeding after the download completes, until interrupted (default)
+        --no-seed              Exit as soon as the download completes
         --seed-ratio <R>       Seed until R times the torrent's size has been uploaded (e.g. 2, 1.5), then stop
         --seed-time <T>        Seed for T after completing, then stop (500ms, 30s, 45m, 12h, 2d, 1h30m)
         --seed-idle <T>        Stop after nothing has been uploaded for T
-                               The --seed-* options imply --seed; the first one that is reached stops
+                               The --seed-* options end the seeding; the first one that is reached stops
                                the torrent. With several torrents the program ends when all have stopped.
 
 OUTPUT
@@ -117,7 +115,7 @@ While running, type commands on standard input; 'help' lists them
 (pause, resume, down, up, add, peer, view, seed, status, quit ...).
 
 Several torrents may be given; they share the speed limits.
-Without --seed the program exits once everything is downloaded.
+With --no-seed the program exits once everything is downloaded.
 Exit status: 0 success, 1 failure, 2 bad usage. Ctrl-C (or SIGTERM/SIGHUP on Unix) stops
 cleanly with status 128+signal, telling trackers we left; a second signal quits at once; progress is kept on disk and a later run resumes from it.";
 
@@ -291,7 +289,7 @@ impl Options {
     pub fn seed_policy(&self) -> rustorrent::seeding::SeedPolicy {
         rustorrent::seeding::SeedPolicy { ratio: self.seed_ratio, time: self.seed_time, idle: self.seed_idle }
     }
-    /// Keep running after the download: `--seed`, or any rule that says when to stop.
+    /// Keep running after the download: unless `--no-seed` was given without any rule that says when to stop.
     pub fn keeps_seeding(&self) -> bool {
         self.seed || !self.seed_policy().is_none()
     }
@@ -480,7 +478,7 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Command, St
         ip_filter: None,
         ipv6: true,
         web_seeds: true,
-        seed: false,
+        seed: true,
         seed_ratio: None,
         seed_time: None,
         seed_idle: None,
@@ -562,6 +560,7 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Command, St
             "--no-web-seeds" => o.web_seeds = false,
             "--upnp" => o.upnp = true,
             "--seed" => o.seed = true,
+            "--no-seed" => o.seed = false,
             "--seed-ratio" => o.seed_ratio = Some(parse_ratio(&value("--seed-ratio")?)?),
             "--seed-time" => o.seed_time = Some(parse_duration(&value("--seed-time")?)?),
             "--seed-idle" => o.seed_idle = Some(parse_duration(&value("--seed-idle")?)?),
@@ -805,7 +804,7 @@ mod tests {
     fn defaults() {
         let o = opts("a.torrent");
         assert_eq!(o.inputs, vec!["a.torrent"]);
-        assert_eq!((o.port, o.dht, o.pex, o.seed, o.quiet), (Some(6881), true, true, false, false));
+        assert_eq!((o.port, o.dht, o.pex, o.seed, o.quiet), (Some(6881), true, true, true, false));
         assert_eq!((o.down_limit, o.up_limit), (None, None));
         assert_eq!(o.output, PathBuf::from("."));
     }
@@ -843,7 +842,7 @@ mod tests {
         ] {
             assert!(args(bad).is_err(), "{bad:?} should fail");
         }
-        // with no torrent the interactive client opens; `main` refuses that where there is no terminal
+        // `main` refuses a run with no torrent, after the config file has had its say
         assert!(args("").is_ok());
     }
 
@@ -929,7 +928,8 @@ mod tests {
     #[test]
     fn seed_options_build_the_policy_and_imply_seeding() {
         let o = opts("a.torrent");
-        assert!(o.seed_policy().is_none() && !o.keeps_seeding());
+        assert!(o.seed_policy().is_none() && o.keeps_seeding(), "seeding is the default");
+        assert!(!opts("--no-seed a.torrent").keeps_seeding());
         let o = opts("--seed a.torrent");
         assert!(o.seed_policy().is_none() && o.keeps_seeding(), "--seed alone seeds until interrupted");
         let o = opts("--seed-ratio 2 --seed-time=1h30m --seed-idle 10m a.torrent");
@@ -938,7 +938,8 @@ mod tests {
             (p.ratio, p.time, p.idle),
             (Some(2.0), Some(Duration::from_secs(5400)), Some(Duration::from_secs(600)))
         );
-        assert!(o.keeps_seeding() && !o.seed, "a rule implies seeding without --seed");
+        let o = opts("--no-seed --seed-time 1m a.torrent");
+        assert!(o.keeps_seeding() && !o.seed, "a rule seeds even after --no-seed");
         assert!(parse_args("--seed-ratio a.torrent".split(' ').map(String::from)).is_err(), "a ratio needs a value");
         assert!(parse_args("--seed-time 0 a.torrent".split(' ').map(String::from)).is_err());
     }

@@ -2,12 +2,10 @@
 
 [README](../README.md) · [Wiki](https://github.com/tr33k/rustorrent/wiki)
 
-rustorrent runs in two ways: as an interactive client in a terminal, and as a command that downloads what it is given and
-exits.
+rustorrent downloads the torrents it is given, shows their progress, and then seeds them.
 
 ## Contents
 
-- [Interactive client](#interactive-client)
 - [Command line](#command-line)
 - [Options](#options)
 - [Configuration file](#configuration-file)
@@ -16,26 +14,6 @@ exits.
 - [JSON output](#json-output)
 - [Resume, proxy and IP filter](#resume-proxy-and-ip-filter)
 
-## Interactive client
-
-Run `rustorrent` without arguments in a terminal.
-
-| Key | Action |
-|---|---|
-| `a` or Enter | Add a torrent: paste a magnet link, or type the path of a `.torrent` file, then press Enter. Esc cancels |
-| `↑` `↓` or `k` `j` | Select |
-| `p` or Space | Pause or resume; retry a torrent that failed |
-| `d` or Delete | Remove: then `y` keeps the files and `f` deletes them |
-| `q` | Quit |
-
-- Downloads are saved to the Downloads folder unless `-o` is given, and keep seeding while the client is open.
-- Speeds and time left are averaged over five seconds.
-- Torrents are remembered in `~/.rustorrent/session`. `RUSTORRENT_HOME` selects another folder.
-- One client can run per home folder.
-
-The interactive client opens when input and output are terminals and none of `--ui` (other than `auto`), `--quiet` or
-`--no-input` is given.
-
 ## Command line
 
 ```text
@@ -43,13 +21,16 @@ rustorrent [OPTIONS] <FILE.torrent | magnet:?...>...
 ```
 
 ```sh
-rustorrent --ui plain "magnet:?xt=urn:btih:..."                  # download a magnet link
+rustorrent "magnet:?xt=urn:btih:..."                             # download a magnet link, then seed
 rustorrent --list-files x.torrent                                # show the files
 rustorrent --ui plain --files 2,4-6 --first 2 x.torrent          # selected files, file 2 first
 rustorrent --ui plain --sequential -o ~/video x.torrent          # in order, for playback
 rustorrent --ui plain -d 2m --peer-down-limit 500k a.torrent     # speed limits
 rustorrent --ui plain --seed-ratio 2 --seed-time 48h x.torrent   # seed until either rule is met
 ```
+
+A download that completes keeps seeding until you quit (type `quit` and press Enter, or press
+Ctrl-C). Use `--no-seed` in scripts that expect the program to exit, or a seeding rule to stop later.
 
 Several torrents share the speed limits. Closed output pipes do not stop a download.
 
@@ -112,7 +93,8 @@ Windows console window, logging off and shutting down are not covered, because W
 
 | Option | Description |
 |---|---|
-| `--seed` | Keep seeding after completion |
+| `--seed` | Keep seeding after completion (default) |
+| `--no-seed` | Exit as soon as the download completes |
 | `--seed-ratio R` | Stop after uploading R times the torrent's size |
 | `--seed-time T` | Stop after seeding for T (`30s`, `45m`, `12h`, `2d`, `1h30m`) |
 | `--seed-idle T` | Stop after nothing has been uploaded for T |
@@ -133,7 +115,7 @@ peer = 10.0.0.5:51413
 
 ## Display modes
 
-Outside the interactive client, `--ui` (or `--dash`, `--plain`, `--json`) selects the output.
+`--ui` (or `--dash`, `--plain`, `--json`) selects the output.
 
 | Mode | Output | Chosen by `auto` |
 |---|---|---|
@@ -180,7 +162,7 @@ Each warning is printed once when it appears, and as a `note` record in JSON mod
 
 ## Runtime commands
 
-Outside the interactive client, commands can be typed or piped on standard input. `--no-input` disables this.
+Commands can be typed or piped on standard input. `--no-input` disables this.
 
 | Command | Action |
 |---|---|

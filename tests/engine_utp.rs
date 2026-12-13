@@ -239,9 +239,15 @@ async fn the_dht_and_utp_share_one_udp_port() {
 
 #[tokio::test]
 async fn a_busy_udp_port_costs_only_utp() {
-    let squatter = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-    let port = squatter.local_addr().unwrap().port();
-    // TCP on that port number is free, UDP is taken
+    // TCP on that port number must be free and UDP taken. A free UDP port does not promise the first: Windows
+    // reserves TCP and UDP ports separately, so ask.
+    let (squatter, port) = loop {
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = udp.local_addr().unwrap().port();
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            break (udp, port);
+        }
+    };
     let e = Engine::start(EngineConfig {
         listen: Some(format!("127.0.0.1:{port}").parse().unwrap()),
         ..cfg(UtpMode::Auto)
