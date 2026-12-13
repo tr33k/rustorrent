@@ -1,150 +1,149 @@
-```text
-                _                            _
- _ __ _   _ ___| |_ ___  _ __ _ __ ___ _ __ | |_
-| '__| | | / __| __/ _ \| '__| '__/ _ \ '_ \| __|
-| |  | |_| \__ \ || (_) | |  | | |  __/ | | | |_
-|_|   \__,_|___/\__\___/|_|  |_|  \___|_| |_|\__|
-                    0x13 "BitTorrent protocol"
-```
+# rustorrent
 
-[![ci](https://github.com/tr33k/rustorrent/actions/workflows/ci.yml/badge.svg)](https://github.com/tr33k/rustorrent/actions/workflows/ci.yml)
-![rust](https://img.shields.io/badge/rust-stable-orange?logo=rust)
-![unsafe](https://img.shields.io/badge/unsafe-forbidden-success)
-![license](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)
+A BitTorrent client and library written in Rust.
 
-**A BitTorrent engine written from the wire up.** Rust + Tokio. Library first, CLI on top.
-No `unsafe`, no libtorrent underneath.
+[![CI](https://github.com/tr33k/rustorrent/actions/workflows/ci.yml/badge.svg)](https://github.com/tr33k/rustorrent/actions/workflows/ci.yml)
+[![Quality gate](https://sonarcloud.io/api/project_badges/measure?project=tr33k_rustorrent&metric=alert_status)](https://sonarcloud.io/summary/new_code?id=tr33k_rustorrent)
+![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)
 
-> `pre-1.0`: the API may still change. See [limitations](docs/LIMITATIONS.md).
+rustorrent is an implementation of the BitTorrent protocol built on [Tokio](https://tokio.rs). It provides an
+interactive terminal client and an embeddable engine, contains no `unsafe` code, and does not wrap libtorrent.
 
-```sh
-git clone https://github.com/tr33k/rustorrent && cd rustorrent
-cargo build --release
-./target/release/rustorrent
-```
+The project is pre-1.0: the API may change between releases. See [Limitations](docs/LIMITATIONS.md).
 
-That's it. Press `a`, paste a magnet link or drag in a `.torrent`, press Enter.
+## Features
 
-```text
- rustorrent 0.1.0   down 3.1 MiB/s   up 210.0 KiB/s   saving to /home/you/Downloads
+- **Terminal client** driven by single keys, with torrents and progress remembered between runs
+- **BitTorrent v1 and v2**, magnet links, DHT, peer exchange, web seeds and local peer discovery
+- **TCP and uTP** transports over IPv4 and IPv6, with optional protocol encryption
+- **Privacy controls:** SOCKS5 proxy and IP blocklists
+- **Bandwidth and seeding rules:** global and per-peer limits; stop by ratio, time or inactivity
+- **Selective and sequential downloading**
+- **Scriptable:** non-interactive mode with JSON output
 
-  name                  size   done         down           up  state
-> demo.bin          24.0 MiB    51%    3.1 MiB/s    210.0 KiB/s  downloading
-```
+## Installation
 
-`p` pause · `d` remove · `↑↓` select · `q` quit. Torrents are remembered, and come back where they left off.
-
-```text
-$ rustorrent --dash -d 3m demo.torrent
-rustorrent 0.1.0  ·  demo.bin  ·  24.0 MiB
-DOWNLOADING ██████████████████▉                    51.0%  12.2 MiB / 24.0 MiB  pieces 49/96
-down   2.8 MiB/s       █▇▇  avg 3.1 MiB/s peak 3.9 MiB/s  ETA 8s (cap 3.0 MiB/s)
-up         0 B/s            sent 0 B  ratio 0.00
-swarm copies 1.00 (min 1 max 1, 0 unavailable)  ·  tracker -  ·  dht off
-[·█████·█····█··██··█·█·█·███····██····█·█··█·█·█··█·██·█·███··░█····█████████·░███··██░·█·█·█·██]
-peer                   client             flags        down          up  have  req
-203.0.113.7:6881       rustorrent 0.0.0.1 D--O--   3.0 MiB/s       0 B/s  100%   32
-· download is at its limit (3.1 MiB/s of 3.0 MiB/s): the cap is the bottleneck, not the swarm
-```
-
-<sub>Sample dashboard. Pieces arrive rarest-first, not left to right.</sub>
-
-## `man rustorrent`, the short one
+rustorrent builds from source with a current stable [Rust toolchain](https://rustup.rs):
 
 ```sh
-rustorrent --list-files x.torrent              # what's inside?
-rustorrent --files 2,4-6 --first 2 x.torrent   # cherry-pick, file 2 first
-rustorrent --sequential x.torrent              # watch while it downloads
-rustorrent -d 2m -u 500k a.torrent b.torrent   # shared speed limits
-rustorrent --encryption require x.torrent      # no plaintext peers
-rustorrent --proxy socks5://host:1080 x.torrent # everything through a proxy
-rustorrent --ip-filter block.txt x.torrent     # refuse listed addresses
-rustorrent --lsd x.torrent                     # find peers on your own network
-rustorrent --seed-ratio 2 x.torrent            # give back, then quit
-rustorrent --ui json x.torrent | jq .          # pipe it somewhere
+cargo install --locked --git https://github.com/tr33k/rustorrent
 ```
 
-All flags, the dashboard legend, runtime commands and the JSON stream: **[docs/CLIENT.md](docs/CLIENT.md)**.
+It is tested in CI on Linux, macOS and Windows.
 
-## Protocol support
+## Usage
 
-| BEP | what | |
-|----:|---|:-:|
-|  3 | peer wire, metainfo, HTTP trackers | ✅ |
-|  5 | DHT | ✅ |
-|  6 | fast extension | ✅ |
-|  9 | magnet links, metadata exchange | ✅ |
-| 10 | extension protocol | ✅ |
-| 11 | peer exchange | ✅ |
-| 12 | multi-tracker tiers | ✅ |
-| 14 | local peer discovery | ✅ |
-| 15 | UDP trackers | ✅ |
-| 19 | web seeds | ✅ |
-| 23 | compact peer lists | ✅ |
-| 27 | private torrents | ✅ |
-| 29 | uTP with LEDBAT + selective acks | ✅ |
-| 32 | IPv6 DHT and listener | ✅ |
-| 52 | BitTorrent v2 (hybrid torrents join the v1 swarm) | ✅ |
-|  — | MSE/PE encryption · HTTPS trackers · UPnP · SOCKS5 proxy · IP filter · fast resume | ✅ |
+### Interactive client
 
-## Under the hood
-
-```text
-  .torrent / magnet
-         │
-  ┌──────▼──────────────────────────────────────────────┐
-  │ Engine   listener · trackers · DHT · PEX · limits   │
-  └──────┬───────────────────────────────┬──────────────┘
-         │ per torrent                   │ per peer
-  ┌──────▼─────────┐     atomics   ┌─────▼────────────┐
-  │ Picker  Choker │◀─────────────▶│ Session (1 task) │◀──▶ TCP / uTP
-  │ Disk           │               └─────┬────────────┘
-  └──────┬─────────┘                     │ spawn_blocking
-         └────────────────────────▶ hash + write
+```sh
+rustorrent
 ```
 
-* **O(1) rarest-first**: availability buckets, shuffled inside each one.
-* **Self-sizing request window**: bandwidth × min RTT, BBR-style. ~10× a fixed window on a simulated 100 ms link.
-* **Back-pressure rate limiting**: to slow a download, stop reading the socket and let TCP do the rest.
-* **Endgame + anti-snubbing**: the last piece never waits on the slowest peer.
+| Key | Action |
+|---|---|
+| `a` | Add a magnet link or `.torrent` file |
+| `↑` `↓` | Select a torrent |
+| `p` | Pause or resume |
+| `d` | Remove, keeping or deleting the files |
+| `q` | Quit |
 
-Deeper: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Benchmarks: [docs/PERFORMANCE.md](docs/PERFORMANCE.md).
+Downloads are saved to your Downloads folder. Options you always want can be set in `~/.rustorrent/config`:
 
-## As a library
+```ini
+down-limit = 5m
+encryption = require
+```
+
+### Command line
+
+When output is piped, or with `--ui`, `--quiet` or `--no-input`, rustorrent downloads what it is given and exits.
+
+```sh
+rustorrent --ui plain -o downloads file.torrent    # download, then exit
+rustorrent --list-files file.torrent               # show the contents of a torrent
+rustorrent --files 2,4-6 file.torrent              # download selected files
+rustorrent --proxy socks5://host:1080 file.torrent # connect through a proxy
+rustorrent --ui json file.torrent                  # machine-readable progress
+```
+
+The full list of options is in the [client documentation](docs/CLIENT.md), and in `rustorrent --help`.
+
+## Library
+
+```toml
+[dependencies]
+rustorrent = { git = "https://github.com/tr33k/rustorrent" }
+```
 
 ```rust
 use rustorrent::engine::{Engine, EngineConfig};
 
 let engine = Engine::start(EngineConfig::default()).await?;
-let t = engine.add_torrent_file("x.torrent", "downloads").await?;
-t.wait_complete().await;
+let torrent = engine.add_torrent_file("file.torrent", "downloads").await?;
+torrent.wait_complete().await;
 ```
 
-File selection, seeding policies, per-peer stats: [docs/LIBRARY.md](docs/LIBRARY.md).
+See the [library guide](docs/LIBRARY.md) for file selection, seeding policies and statistics.
 
-## Tests
+## Protocol support
 
-```sh
-cargo test          # unit, scripted raw-wire peers, fuzzing, hostile swarm
-scripts/check.sh    # the full gate
-```
+| BEP | Feature |
+|----:|---|
+|  3 | Core protocol, metainfo and HTTP trackers |
+|  5 | Distributed hash table |
+|  6 | Fast extension |
+|  9 | Magnet links and metadata exchange |
+| 10 | Extension protocol |
+| 11 | Peer exchange |
+| 12 | Multiple trackers |
+| 14 | Local peer discovery |
+| 15 | UDP trackers |
+| 19 | Web seeds |
+| 23 | Compact peer lists |
+| 27 | Private torrents |
+| 29 | uTP |
+| 32 | IPv6 |
+| 52 | BitTorrent v2 (hybrid torrents are downloaded as v1) |
+
+Also supported: MSE/PE encryption, HTTPS trackers, UPnP port mapping, SOCKS5, IP filtering and fast resume.
+
+## Documentation
+
+| Document | Contents |
+|---|---|
+| [Client](docs/CLIENT.md) | Options, configuration and output formats |
+| [Library](docs/LIBRARY.md) | Using the engine from your own program |
+| [Architecture](docs/ARCHITECTURE.md) | How the components fit together |
+| [Performance](docs/PERFORMANCE.md) | Benchmarks and how to reproduce them |
+| [Limitations](docs/LIMITATIONS.md) | What is missing or incomplete |
 
 ## Security
 
-Everything off the wire is treated as hostile. The code has had no independent audit. By design:
+All data received from the network is treated as untrusted. The code has not been independently audited. Be aware
+of the following:
 
-* A torrent writes the names it declares inside the download folder, replacing files already there, and removing it
-  with files deletes them. Give it a folder of its own.
-* Peers, trackers, the DHT and web seed URLs can make the client connect to any address, including ones on your local network.
-  Only tracker and web seed requests to this machine and its link are restricted.
-* uTP and DHT run over UDP: forged openings can occupy slots briefly, and DHT replies are not rate-limited.
-* Encryption hides the protocol, not you. Peers see your IP address unless you use `--proxy`.
-* The IP filter covers peers only, not trackers, DHT nodes or web seeds.
-* Windows will not warn before running a downloaded file.
+- A torrent writes the file names it declares inside the download folder, replacing existing files, and removing it
+  with its files deletes them. Use a dedicated folder.
+- Peers, trackers, the DHT and web seed URLs can make the client connect to arbitrary addresses, including ones on
+  your local network. Only tracker and web seed requests to the local machine and link are restricted.
+- uTP and DHT run over UDP: forged openings can briefly occupy connection slots, and DHT replies are not rate-limited.
+- Protocol encryption does not hide your identity. Peers see your IP address unless you use `--proxy`.
+- The IP filter applies to peers, not to trackers, DHT nodes or web seeds.
+- Windows does not warn before running a downloaded file.
 
-Reporting: [SECURITY.md](SECURITY.md).
+To report a vulnerability, see [SECURITY.md](SECURITY.md).
 
----
+## Contributing
 
-[Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md) · [Apache-2.0](LICENSE-APACHE) **or** [MIT](LICENSE-MIT), at your option.
-Contributions are dual-licensed the same way.
+Contributions are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md), and run the checks before opening a pull request:
+
+```sh
+scripts/check.sh
+```
+
+Changes are recorded in the [changelog](CHANGELOG.md).
+
+## License
+
+Licensed under either of [Apache License 2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT), at your option. Contributions
+are accepted under the same terms.
