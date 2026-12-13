@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 pub const HELP: &str = "\
-rustorrent - a BitTorrent client for people who read the logs
+rustorrent - a BitTorrent client
 
 USAGE:
     rustorrent                        open the client; torrents are remembered between runs

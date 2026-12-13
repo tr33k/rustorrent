@@ -1,10 +1,10 @@
 //! The interactive client: what `rustorrent` does when run in a terminal. A list of torrents that is remembered
 //! between runs, driven by single keys.
 
-use crate::cli::{fmt_bytes, fmt_eta, fmt_rate, Options};
-use crate::display::{cell, fit, state_name};
+use crate::cli::{fmt_bytes, fmt_duration, fmt_rate, Options};
+use crate::display::{cell, fit};
 use crate::session::{clean, Id, Item, Session, Source};
-use console::{Key, Term};
+use console::{Key, Style, Term};
 use rustorrent::engine::{AddOptions, Engine, EngineConfig, State, TorrentHandle, TorrentStats};
 use std::io::Write;
 use std::net::SocketAddr;
@@ -14,8 +14,12 @@ use std::time::Duration;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio::task::AbortHandle;
 
-const KEYS: &str = " a add   p pause/resume   d remove   up/down select   q quit";
-const WELCOME: &str = "No torrents yet. Press a, paste a magnet link or the path of a .torrent file, then press Enter.";
+const KEYS: &str = " [a] Add   [p] Pause/Resume   [d] Remove   [↑↓] Select   [q] Quit";
+const WELCOME: [&str; 3] = [
+    "No torrents yet.",
+    "Press a, paste a magnet link or the path of a .torrent file, then press Enter.",
+    "Downloads keep going while this window is open, and are remembered when you close it.",
+];
 
 type Added = (Id, Result<TorrentHandle, String>);
 
@@ -45,17 +49,102 @@ pub struct Client {
     defaults: AddOptions,
     peers: Vec<SocketAddr>,
     added: UnboundedSender<Added>,
+    /// Draw with colours.
+    color: bool,
 }
 
-/// One torrent as a line of the list.
-fn line(name: &str, size: &str, done: &str, down: &str, up: &str, state: &str, width: usize) -> String {
-    let fixed = 2 + 11 + 7 + 13 + 13 + 14;
-    let name = cell(name, width.saturating_sub(fixed).clamp(12, 60));
-    format!("{name}  {size:>9}  {done:>5}  {down:>11}  {up:>11}  {state}")
+/// Which columns fit, and how wide the elastic ones are.
+struct Columns {
+    name: usize,
+    size: bool,
+    bar: usize,
+    down: bool,
+    up: bool,
+    left: bool,
+}
+
+impl Columns {
+    fn for_width(width: usize) -> Columns {
+        let bar = match width {
+            120.. => 20,
+            95.. => 10,
+            _ => 0,
+        };
+        let (size, down, up, left) = (width >= 50, width >= 70, width >= 80, width >= 110);
+        // the marker, the percentage and the status are always there
+        let mut used = 2 + 6 + 13;
+        used += if size { 12 } else { 0 };
+        used += if bar > 0 { bar + 1 } else { 0 };
+        used += if down { 13 } else { 0 };
+        used += if up { 13 } else { 0 };
+        used += if left { 10 } else { 0 };
+        let name = width.saturating_sub(used + 1).max(8);
+        Columns { name, size, bar, down, up, left }
+    }
+
+    /// One row. `status` is styled apart from the rest, so it is returned apart.
+    fn row(&self, mark: &str, c: &[&str; 6]) -> String {
+        let [name, size, progress, down, up, left] = c;
+        let mut out = format!("{mark}{}", cell(name, self.name));
+        if self.size {
+            out.push_str(&format!("  {size:>10}"));
+        }
+        let progress_width = if self.bar > 0 { self.bar + 5 } else { 4 };
+        out.push_str(&format!("  {progress:>progress_width$}"));
+        for (wanted, text, w) in [(self.down, down, 11), (self.up, up, 11), (self.left, left, 8)] {
+            if wanted {
+                out.push_str(&format!("  {text:>w$}"));
+            }
+        }
+        out.push_str("  ");
+        out
+    }
 }
 
 fn percent(s: &TorrentStats) -> u64 {
     (s.bytes_done * 100).checked_div(s.bytes_total).unwrap_or(100)
+}
+
+fn progress(s: &TorrentStats, bar: usize) -> String {
+    let p = percent(s);
+    if bar == 0 {
+        return format!("{p}%");
+    }
+    let full = (p as usize * bar / 100).min(bar);
+    format!("{}{} {p:>3}%", "█".repeat(full), "░".repeat(bar - full))
+}
+
+/// A speed, or a dash for none: a column of "0 B/s" is noise.
+fn speed(n: u64) -> String {
+    if n == 0 {
+        "-".into()
+    } else {
+        fmt_rate(n)
+    }
+}
+
+fn time_left(s: &TorrentStats) -> String {
+    let left = s.bytes_total.saturating_sub(s.bytes_done);
+    match (s.state, s.download_rate) {
+        (State::Downloading, rate) if rate > 0 => fmt_duration(Duration::from_secs(left.div_ceil(rate))),
+        _ => "-".into(),
+    }
+}
+
+/// The word for a torrent's condition and its colour.
+fn status(row: &Row, stats: Option<&TorrentStats>) -> (&'static str, Style) {
+    let plain = Style::new();
+    match stats.map(|s| s.state) {
+        Some(State::Checking) => ("Checking", plain.magenta()),
+        Some(State::Downloading) => ("Downloading", plain.cyan()),
+        Some(State::Seeding) => ("Seeding", plain.green()),
+        Some(State::Paused) => ("Paused", plain.yellow()),
+        Some(State::Finished) => ("Finished", plain.green()),
+        Some(State::Error) => ("Error", plain.red()),
+        None if row.error.is_some() => ("Failed", plain.red()),
+        None if row.item.paused => ("Paused", plain.yellow()),
+        None => ("Finding", plain.magenta()),
+    }
 }
 
 impl Client {
@@ -78,6 +167,7 @@ impl Client {
             defaults,
             peers: o.peers.clone(),
             added,
+            color: !o.no_color && console::colors_enabled(),
         };
         (client, rx)
     }
@@ -234,85 +324,118 @@ impl Client {
         true
     }
 
-    /// The screen, as at most `height` lines no wider than `width`.
+    fn paint(&self, text: String, style: Style) -> String {
+        if self.color {
+            style.force_styling(true).apply_to(text).to_string()
+        } else {
+            text
+        }
+    }
+
+    /// The screen, as exactly `height` lines (more only if that is under 11) no wider than `width`.
     pub fn render(&self, width: usize, height: usize) -> Vec<String> {
+        let w = width.saturating_sub(1);
         let stats: Vec<Option<TorrentStats>> = self.rows.iter().map(|r| r.handle.as_ref().map(|h| h.stats())).collect();
         let total = |f: fn(&TorrentStats) -> u64| stats.iter().flatten().map(f).sum::<u64>();
-        let mut out = vec![format!(
-            " rustorrent {}   down {}   up {}   saving to {}",
-            env!("CARGO_PKG_VERSION"),
-            fmt_rate(total(|s| s.download_rate)),
-            fmt_rate(total(|s| s.upload_rate)),
-            self.dir.display()
-        )];
+        let strong = Style::new().bold();
+        let faint = Style::new().dim();
+        let bar_style = Style::new().reverse();
+        let rule = self.paint("─".repeat(w), faint.clone());
+
+        let title = format!(" rustorrent {}", env!("CARGO_PKG_VERSION"));
+        let speeds = format!("↓ {}   ↑ {} ", fmt_rate(total(|s| s.download_rate)), fmt_rate(total(|s| s.upload_rate)));
+        let gap = w.saturating_sub(title.chars().count() + speeds.chars().count()).max(1);
+        let mut out = vec![self.paint(cell(&format!("{title}{}{speeds}", " ".repeat(gap)), w), bar_style.clone())];
         out.push(String::new());
-        // what is below the list: a blank, two lines about the selection, the note or prompt, the keys
-        let room = height.saturating_sub(out.len() + 1 + 5).max(1);
+
+        // below the list: a rule, the selected torrent's name and two lines about it, the note, the keys
+        let room = height.saturating_sub(4 + 6).max(1);
+        let cols = Columns::for_width(width);
+        let header = cols.row("  ", &["NAME", "SIZE", "PROGRESS", "DOWN", "UP", "LEFT"]) + "STATUS";
+        out.push(self.paint(fit(&header, w), strong.clone()));
+        out.push(rule.clone());
+        let listed = out.len();
         if self.rows.is_empty() {
-            out.push(format!(" {WELCOME}"));
-        } else {
-            out.push(format!("  {}", line("name", "size", "done", "down", "up", "state", width)));
-            let first = self.selected.saturating_sub(room - 1);
-            for (i, row) in self.rows.iter().enumerate().skip(first).take(room) {
-                let mark = if i == self.selected { "> " } else { "  " };
-                let text = match &stats[i] {
-                    Some(s) => line(
-                        &row.item.name,
-                        &fmt_bytes(s.bytes_total),
-                        &format!("{}%", percent(s)),
-                        &fmt_rate(s.download_rate),
-                        &fmt_rate(s.upload_rate),
-                        state_name(s.state),
-                        width,
-                    ),
-                    None => {
-                        let state = match (&row.error, row.item.paused) {
-                            (Some(_), _) => "failed",
-                            (None, true) => "paused",
-                            (None, false) => "finding",
-                        };
-                        line(&row.item.name, "", "", "", "", state, width)
-                    }
-                };
-                out.push(format!("{mark}{text}"));
-            }
+            out.push(String::new());
+            out.extend(WELCOME.iter().take(room.saturating_sub(1).max(1)).map(|l| fit(&format!("  {l}"), w)));
         }
-        out.push(String::new());
+        let first = self.selected.saturating_sub(room - 1);
+        for (i, row) in self.rows.iter().enumerate().skip(first).take(room) {
+            let s = stats[i].as_ref();
+            let chosen = i == self.selected;
+            let mark = if chosen { "► " } else { "  " };
+            let cells = match s {
+                Some(s) => [
+                    fmt_bytes(s.bytes_total),
+                    progress(s, cols.bar),
+                    speed(s.download_rate),
+                    speed(s.upload_rate),
+                    time_left(s),
+                ],
+                None => ["-", "-", "-", "-", "-"].map(String::from),
+            };
+            let [size, done, down, up, left] = &cells;
+            let text = cols.row(mark, &[&row.item.name, size, done, down, up, left]);
+            let (word, color) = status(row, s);
+            out.push(if chosen {
+                self.paint(cell(&format!("{text}{word}"), w), bar_style.clone())
+            } else if text.chars().count() + word.len() <= w {
+                format!("{text}{}", self.paint(word.to_string(), color))
+            } else {
+                fit(&format!("{text}{word}"), w)
+            });
+        }
+        out.resize(listed + room, String::new());
+
+        out.push(rule);
+        let mut about = [String::new(), String::new(), String::new()];
         if let Some(row) = self.rows.get(self.selected) {
-            let (first, second) = match stats.get(self.selected).and_then(Option::as_ref) {
+            about[0] = row.item.name.clone();
+            match stats.get(self.selected).and_then(Option::as_ref) {
                 Some(s) => {
-                    let left = s.bytes_total.saturating_sub(s.bytes_done);
-                    let eta = match s.state {
-                        State::Downloading => format!("   time left {}", fmt_eta(left, s.download_rate)),
-                        _ => String::new(),
-                    };
                     let tracker = s.tracker.as_ref().and_then(|t| t.error.as_ref());
                     let trouble = s.error.as_ref().or(tracker).map_or(String::new(), |e| format!("   {}", clean(e)));
-                    (
-                        format!(" peers {}   ratio {:.2}{eta}{trouble}", s.peers, s.share_ratio),
-                        format!(" in {}", row.item.dir.display()),
-                    )
+                    about[1] = format!(
+                        "Peers {}   Downloaded {} of {}   Ratio {:.2}{trouble}",
+                        s.peers,
+                        fmt_bytes(s.bytes_done),
+                        fmt_bytes(s.bytes_total),
+                        s.share_ratio
+                    );
+                    about[2] = format!("Folder {}", row.item.dir.display());
                 }
                 None => match &row.error {
-                    Some(e) => (format!(" {e}"), " press p to try again, or d to remove it".to_string()),
-                    None => (" getting the torrent's details from other peers...".to_string(), String::new()),
+                    Some(e) => {
+                        about[1] = e.clone();
+                        about[2] = "Press p to try again, or d to remove it.".into();
+                    }
+                    None => about[1] = "Getting the torrent's details from other peers...".into(),
                 },
-            };
-            out.push(first);
-            out.push(second);
+            }
+        } else {
+            about[2] = format!("Saving to {}", self.dir.display());
         }
+        let [name, first_line, second_line] = about;
+        out.push(self.paint(fit(&format!(" {name}"), w), strong.clone()));
+        out.push(fit(&format!(" {first_line}"), w));
+        out.push(self.paint(fit(&format!(" {second_line}"), w), faint));
+
         let name = self.rows.get(self.selected).map_or("", |r| r.item.name.as_str());
         out.push(match &self.mode {
-            Mode::List => format!(" {}", self.note),
+            Mode::List => self.paint(fit(&format!(" {}", self.note), w), Style::new().yellow()),
             // the end of a long link is what shows that it arrived whole
             Mode::Typing(text) => {
                 let skip = text.chars().count().saturating_sub(width.saturating_sub(24));
-                format!(" add (Esc cancels): {}_", text.chars().skip(skip).collect::<String>())
+                let shown = text.chars().skip(skip).collect::<String>();
+                self.paint(fit(&format!(" Add (Esc cancels): {shown}_"), w), strong)
             }
-            Mode::ConfirmRemove => format!(" remove {name}?  y: keep files   f: delete files too   other: cancel"),
+            Mode::ConfirmRemove => {
+                let ask = format!(" Remove {name}?  [y] keep files   [f] delete files too   [other] cancel");
+                self.paint(fit(&ask, w), Style::new().red().bold())
+            }
         });
-        out.push(KEYS.to_string());
-        out.iter().map(|l| fit(l, width.saturating_sub(1))).collect()
+        out.push(self.paint(cell(KEYS, w), bar_style));
+        out
     }
 }
 
@@ -337,8 +460,8 @@ fn draw(term: &Term, client: &Client) {
     let mut out = term.clone();
     let _ = term.move_cursor_to(0, 0);
     for l in lines {
-        let _ = term.clear_line();
-        let _ = writeln!(out, "{l}");
+        // write over what was there and then erase the rest of the line: clearing first would flicker
+        let _ = writeln!(out, "{l}\x1b[K");
     }
     let _ = term.clear_to_end_of_screen();
     let _ = term.flush();

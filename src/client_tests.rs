@@ -58,6 +58,7 @@ async fn client(home: &Home) -> (Client, UnboundedReceiver<Added>) {
     let engine = Engine::start(quiet_engine()).await.unwrap();
     let session = Session::open(&home.0).unwrap();
     let (mut c, rx) = Client::new(engine, session, &o, home.down());
+    c.color = false;
     c.restore();
     (c, rx)
 }
@@ -113,7 +114,7 @@ async fn what_was_added_and_paused_is_there_next_time() {
     press(&mut c, &add(&home.0.join("a.torrent"))).await;
     arrive(&mut c, &mut rx).await;
     settled(&c, State::Downloading).await;
-    assert!(screen(&c).contains("> blob"), "{}", screen(&c));
+    assert!(screen(&c).contains("► blob"), "{}", screen(&c));
     press(&mut c, "p").await;
     settled(&c, State::Paused).await;
     c.engine.shutdown_graceful(Duration::from_secs(5)).await;
@@ -141,7 +142,7 @@ async fn removing_asks_first_and_deletes_files_only_on_f() {
         arrive(&mut c, &mut rx).await;
         settled(&c, State::Seeding).await;
         press(&mut c, "d").await;
-        assert!(screen(&c).contains("remove blob?"), "{}", screen(&c));
+        assert!(screen(&c).contains("Remove blob?"), "{}", screen(&c));
         press(&mut c, answer).await;
         assert_eq!(!c.rows.is_empty(), kept_in_list, "{answer}");
         assert_eq!(file.exists(), file_stays, "{answer}");
@@ -175,7 +176,7 @@ async fn a_magnet_link_being_looked_for_can_be_removed() {
     let (mut c, _rx) = client(&home).await;
     let link = format!("magnet:?xt=urn:btih:{}&dn=some%1b%5bthing&x.pe=127.0.0.1:9", "ab".repeat(20));
     press(&mut c, &format!("a{link}\n")).await;
-    assert!(screen(&c).contains("finding"), "{}", screen(&c));
+    assert!(screen(&c).contains("Finding"), "{}", screen(&c));
     assert!(!screen(&c).contains('\x1b'), "a name cannot reach the terminal");
     press(&mut c, "dy").await;
     assert!(c.rows.is_empty());
@@ -190,11 +191,11 @@ async fn the_screen_fits_and_follows_the_selection() {
         let link = format!("magnet:?xt=urn:btih:{}&dn=item{i:02}&x.pe=127.0.0.1:9", format!("{i:02x}").repeat(20));
         press(&mut c, &format!("a{link}\n")).await;
     }
-    for (w, h) in [(80, 24), (40, 12), (200, 50)] {
+    for (w, h) in [(80, 24), (40, 12), (100, 30), (200, 50)] {
         let lines = c.render(w, h);
-        assert!(lines.len() <= h, "{} lines for {h}", lines.len());
-        assert!(lines.iter().all(|l| l.chars().count() < w));
-        assert!(lines.iter().any(|l| l.starts_with("> item39")), "{lines:#?}");
+        assert_eq!(lines.len(), h, "the keys stay at the bottom");
+        assert!(lines.iter().all(|l| l.chars().count() < w), "{w}: {lines:#?}");
+        assert!(lines.iter().any(|l| l.starts_with("► item39")), "{lines:#?}");
     }
 }
 
