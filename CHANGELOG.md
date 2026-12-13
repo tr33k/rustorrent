@@ -5,7 +5,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); version
 
 ## [Unreleased]
 
+### Fixed
+- With no port specified, the engine could end up without uTP when the system's TCP port was not free for UDP.
+
 ### Client features
+- **Interactive client by default**: `rustorrent` in a terminal opens a list of torrents driven by single keys,
+  remembered between runs, saving to the Downloads folder, with `~/.rustorrent/config` for standing options.
+  New dependency: `console` (and `encode_unicode` on Windows). Scripts and pipes behave as before.
 - **Fast resume**: a clean stop is recorded and the next start skips the full check. `EngineConfig::fast_resume`;
   on in the CLI (`--no-resume` to turn off).
 - **SOCKS5 proxy**: `EngineConfig::proxy`, `TlsConfig::proxy`, `rustorrent::proxy`, CLI `--proxy`.

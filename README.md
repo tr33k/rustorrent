@@ -20,8 +20,19 @@ No `unsafe`, no libtorrent underneath.
 ```sh
 git clone https://github.com/tr33k/rustorrent && cd rustorrent
 cargo build --release
-./target/release/rustorrent magnet:?xt=urn:btih:<hash>
+./target/release/rustorrent
 ```
+
+That's it. Press `a`, paste a magnet link or drag in a `.torrent`, press Enter.
+
+```text
+ rustorrent 0.1.0   down 3.1 MiB/s   up 210.0 KiB/s   saving to /home/you/Downloads
+
+  name                  size   done         down           up  state
+> demo.bin          24.0 MiB    51%    3.1 MiB/s    210.0 KiB/s  downloading
+```
+
+`p` pause · `d` remove · `↑↓` select · `q` quit. Torrents are remembered, and come back where they left off.
 
 ```text
 $ rustorrent --dash -d 3m demo.torrent

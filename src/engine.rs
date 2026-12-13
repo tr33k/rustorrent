@@ -708,6 +708,39 @@ fn listen_v6_only(addr: SocketAddr, buffer: usize) -> io::Result<tokio::net::Tcp
     tokio::net::TcpListener::from_std(s.into())
 }
 
+fn listen_tcp(addr: SocketAddr, buffer: u32) -> io::Result<TcpListener> {
+    let sock = if addr.is_ipv4() { TcpSocket::new_v4()? } else { TcpSocket::new_v6()? };
+    sock.set_reuseaddr(true).ok();
+    if buffer > 0 {
+        sock.set_send_buffer_size(buffer).ok();
+        sock.set_recv_buffer_size(buffer).ok();
+    }
+    sock.bind(addr)?;
+    sock.listen(1024)
+}
+
+/// How many ports to try. Windows reserves UDP ports in blocks of about a hundred.
+const PORT_TRIES: usize = 128;
+
+/// Listen on TCP and, through `udp`, on the same port number. When the system picks the port (`addr` asks for 0),
+/// a number that is not free for UDP is passed over; a port that was asked for is used either way.
+fn listen_pair<U>(
+    addr: SocketAddr,
+    buffer: u32,
+    mut udp: impl FnMut(SocketAddr) -> io::Result<Option<U>>,
+) -> io::Result<(TcpListener, Option<U>)> {
+    // held until we are done, so that the system does not offer the same port again
+    let mut passed_over = Vec::new();
+    loop {
+        let listener = listen_tcp(addr, buffer)?;
+        match udp(listener.local_addr()?) {
+            Ok(u) => return Ok((listener, u)),
+            Err(_) if addr.port() == 0 && passed_over.len() + 1 < PORT_TRIES => passed_over.push(listener),
+            Err(_) => return Ok((listener, None)),
+        }
+    }
+}
+
 /// Counts a tracker loop while it lives, so [`Engine::shutdown_graceful`] can wait for the farewell announces.
 struct TrackerLoopGuard(Arc<Inner>);
 impl Drop for TrackerLoopGuard {
@@ -746,18 +779,16 @@ impl Engine {
             (cfg.dht, cfg.lsd, cfg.upnp) = (None, None, None);
         }
         cfg.tracker_tls.proxy = cfg.proxy.clone();
-        let listener = match cfg.listen.filter(|_| cfg.utp != UtpMode::Only) {
+        let (listener, mut udp) = match cfg.listen.filter(|_| cfg.utp != UtpMode::Only) {
             Some(addr) => {
-                let sock = if addr.is_ipv4() { TcpSocket::new_v4()? } else { TcpSocket::new_v6()? };
-                sock.set_reuseaddr(true).ok();
-                if cfg.socket_buffer > 0 {
-                    sock.set_send_buffer_size(cfg.socket_buffer).ok();
-                    sock.set_recv_buffer_size(cfg.socket_buffer).ok();
-                }
-                sock.bind(addr)?;
-                Some(sock.listen(1024)?)
+                let udp = |at| match cfg.utp {
+                    UtpMode::Off => Ok(None),
+                    _ => crate::utp::bind_udp(at, cfg.socket_buffer as usize).map(Some),
+                };
+                let (l, u) = listen_pair(addr, cfg.socket_buffer, udp)?;
+                (Some(l), u)
             }
-            None => None,
+            None => (None, None),
         };
         let local_addr = listener.as_ref().and_then(|l| l.local_addr().ok());
         // uTP lives on a UDP socket with the TCP listen port's number, which is where peers look for it. The DHT
@@ -773,7 +804,7 @@ impl Engine {
                 _ => SocketAddr::from(([0, 0, 0, 0], 0)),
             };
             // a busy port only costs us uTP
-            crate::utp::bind_udp(want, cfg.socket_buffer as usize).ok().map(|sock| {
+            udp.take().or_else(|| crate::utp::bind_udp(want, cfg.socket_buffer as usize).ok()).map(|sock| {
                 let sock = Arc::new(sock);
                 let share = cfg.dht.as_ref().is_some_and(|d| d.bind == want);
                 let feed = share.then(|| {
@@ -2429,5 +2460,31 @@ mod lifetime_tests {
         }
         assert_eq!(weak.strong_count(), 0, "a removed torrent is still referenced");
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod port_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_port_that_udp_cannot_have_is_passed_over() {
+        let mut asked = Vec::new();
+        let (l, u) = listen_pair("127.0.0.1:0".parse().unwrap(), 0, |at| {
+            asked.push(at.port());
+            if asked.len() < 4 {
+                Err(io::ErrorKind::AddrInUse.into())
+            } else {
+                Ok(Some(at.port()))
+            }
+        })
+        .unwrap();
+        assert_eq!(u, Some(l.local_addr().unwrap().port()));
+        assert_eq!(asked.len(), 4);
+        assert!(!asked[..3].contains(&asked[3]));
+        // never for ever
+        let none: (_, Option<()>) =
+            listen_pair("127.0.0.1:0".parse().unwrap(), 0, |_| Err(io::ErrorKind::AddrInUse.into())).unwrap();
+        assert!(none.1.is_none());
     }
 }

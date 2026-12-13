@@ -7,10 +7,16 @@ pub const HELP: &str = "\
 rustorrent - a BitTorrent client for people who read the logs
 
 USAGE:
+    rustorrent                        open the client; torrents are remembered between runs
     rustorrent [OPTIONS] <FILE.torrent | magnet:?...>...
 
+In a terminal you get the interactive client: a adds, p pauses, d removes, q quits. Piped, or with
+--ui, --quiet or --no-input, it downloads what it is given and exits. Options you always want can go
+in ~/.rustorrent/config, one per line.
+
 TRANSFER
-    -o, --output <DIR>         Where to save downloads (default: current directory)
+    -o, --output <DIR>         Where to save downloads (default: current directory; the
+                               interactive client uses your Downloads folder)
     -d, --down-limit <N>       Total download speed limit; 0 = unlimited
     -u, --up-limit <N>         Total upload speed limit; 0 = unlimited
         --peer-down-limit <N>  Download speed limit for each single peer; 0 = unlimited
@@ -275,6 +281,8 @@ pub struct Options {
     pub sequential: bool,
     /// Print the files of each `.torrent` and exit.
     pub list_files: bool,
+    /// `-o` was used, so it is not for us to choose where downloads go.
+    pub output_given: bool,
     pub tune: Tuning,
 }
 
@@ -488,6 +496,7 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Command, St
         first_files: Vec::new(),
         sequential: false,
         list_files: false,
+        output_given: false,
         tune: Tuning::default(),
     };
     let mut it = args.into_iter();
@@ -512,7 +521,10 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Command, St
             "-h" | "--help" => return Ok(Command::Help),
             "-V" | "--version" => return Ok(Command::Version),
             "--" => only_inputs = true,
-            "-o" | "--output" => o.output = PathBuf::from(value("--output")?),
+            "-o" | "--output" => {
+                o.output = PathBuf::from(value("--output")?);
+                o.output_given = true;
+            }
             "-d" | "--down-limit" => o.down_limit = parse_rate(&value("--down-limit")?)?,
             "-u" | "--up-limit" => o.up_limit = parse_rate(&value("--up-limit")?)?,
             "--peer-down-limit" => o.peer_down_limit = parse_rate(&value("--peer-down-limit")?)?,
@@ -679,9 +691,6 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Command, St
             return Err(format!("unknown option '{a}'"));
         }
     }
-    if o.inputs.is_empty() {
-        return Err("no torrent given".into());
-    }
     o.tune.validate()?;
     if o.inputs.len() > 1 && !(o.only_files.is_empty() && o.skip_files.is_empty() && o.first_files.is_empty()) {
         return Err("--files, --skip and --first need a single torrent or magnet link".into());
@@ -822,7 +831,6 @@ mod tests {
         assert_eq!(args("a.torrent --help").unwrap(), Command::Help);
         assert_eq!(args("--version").unwrap(), Command::Version);
         for bad in [
-            "",
             "--bogus a",
             "-o",
             "a --down-limit",
@@ -835,7 +843,8 @@ mod tests {
         ] {
             assert!(args(bad).is_err(), "{bad:?} should fail");
         }
-        assert_eq!(args("").unwrap_err(), "no torrent given");
+        // with no torrent the interactive client opens; `main` refuses that where there is no terminal
+        assert!(args("").is_ok());
     }
 
     #[test]

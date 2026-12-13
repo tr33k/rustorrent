@@ -2,6 +2,24 @@
 
 [← README](../README.md)
 
+## The interactive client
+
+Run `rustorrent` in a terminal. Nothing needs setting up.
+
+| key | does |
+|---|---|
+| `a` or Enter | add: paste a magnet link, or type or drag in the path of a `.torrent`, then Enter (Esc cancels) |
+| `↑` `↓` or `k` `j` | select |
+| `p` or space | pause or resume; retries a torrent that failed |
+| `d` | remove: then `y` keeps the files, `f` deletes them |
+| `q` | quit |
+
+Downloads go to your Downloads folder (`-o` changes that) and keep seeding while the client is open. Torrents are
+remembered in `~/.rustorrent/session` (`RUSTORRENT_HOME` moves it). Options you always want go in
+`~/.rustorrent/config`, one per line, for example `down-limit = 2m`. Only one client runs per home folder.
+
+Piped, or with `--ui`, `--quiet` or `--no-input`, it behaves as a one-off command: download what it is given, then exit.
+
 ## Options
 
 ```text
