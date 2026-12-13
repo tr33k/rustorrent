@@ -314,11 +314,11 @@ async fn a_peer_that_is_not_up_yet_is_retried() {
     std::fs::write(sd.join("late.bin"), &data).unwrap();
     let tf = dd.join("late.torrent");
     std::fs::write(&tf, &t).unwrap();
-    // reserve a port nobody listens on yet
-    let port = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap().port()
-    };
+    // A port nobody listens on yet, and that nobody is handed meanwhile: below the range the system gives out for
+    // port 0 and for outgoing connections, which other tests draw from all the time.
+    let port = (20_000 + (std::process::id() % 5_000) as u16..30_000)
+        .find(|&p| std::net::TcpListener::bind(("127.0.0.1", p)).is_ok())
+        .expect("a free port");
     let peer = format!("127.0.0.1:{port}");
     let mut child = tokio::task::spawn_blocking({
         let (tf, d) = (tf.clone(), dd.0.clone());

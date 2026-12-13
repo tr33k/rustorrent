@@ -1,8 +1,11 @@
 //! The client driven by key presses, with no terminal and nothing outside this machine.
-use super::*;
-use rustorrent::engine::UtpMode;
-use sha1::{Digest, Sha1};
-use std::path::Path;
+use super::{Added, Client, Mode};
+use crate::session::Session;
+use console::Key;
+use rustorrent::engine::{Engine, EngineConfig, State, UtpMode};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use tokio::sync::mpsc::UnboundedReceiver;
 
 const PLEN: usize = 32 * 1024;
 
@@ -14,7 +17,7 @@ fn torrent() -> Vec<u8> {
     let data = data();
     let mut pieces = Vec::new();
     for c in data.chunks(PLEN) {
-        pieces.extend_from_slice(&Sha1::digest(c));
+        pieces.extend_from_slice(&rustorrent::sha1_of(&[c]));
     }
     let mut t = format!("d4:infod6:lengthi{}e4:name4:blob12:piece lengthi{PLEN}e6:pieces{}:", data.len(), pieces.len())
         .into_bytes();
