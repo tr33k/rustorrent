@@ -17,6 +17,11 @@
   instructions. Not yet tested against other v2 clients.
 * **Web seeds** are BEP 19 only (not the older BEP 17), at most four per torrent, two connections each, and HTTP proxies
   are not supported.
+* **Proxy:** SOCKS5 only (no HTTP proxy), and no UDP through it, so there is no uTP, DHT or UDP tracker behind a proxy.
+* **IP filter** applies to peers, not to trackers, DHT nodes or web seeds, and is read once at start-up.
+* **Local peer discovery** is IPv4 only and announces on the system's default interface.
+* **Fast resume** records only finished pieces, at a clean stop. It trusts size and modification time, so a change that
+  preserves both goes unnoticed (`--no-resume` checks everything).
 * **UPnP** only: there is no NAT-PMP or PCP. It searches from the interface that holds the default route, which with a
   full-tunnel VPN is not the one facing your router. If the client is killed, a mapping expires after an hour, or stays
   on a router that only grants permanent ones.

@@ -21,6 +21,10 @@ rustorrent [OPTIONS] <FILE.torrent | magnet:?...>...
       --files LIST  --skip LIST    download only these / all but these (e.g. 1,3-5)
       --first LIST                 fetch these files before the others
       --sequential                 fetch pieces in order instead of rarest first
+      --lsd                        find peers on your own network (off by default)
+      --proxy <URL>                socks5://[user:password@]host:port for every connection
+      --ip-filter <FILE>           refuse peers listed in a blocklist
+      --no-resume                  check every file at start-up
       --upnp                       ask the router to forward our ports (off by default)
       --encryption MODE            off, allow (default), prefer, require
       --seed                       keep seeding after completion, until interrupted
@@ -46,6 +50,20 @@ rustorrent --no-dht --no-pex --peer 10.0.0.5:51413 x.torrent    # a private, han
 rustorrent --seed-ratio 2 --seed-time 48h x.torrent             # seed to 2.0 or two days, whichever comes first
 rustorrent --ca-cert myca.pem https://tracker.internal/...      # the tracker's own CA
 ```
+
+## Restarting, proxies and blocklists
+
+**Fast resume.** A clean stop writes `.<info hash>.resume` beside the download. The next start trusts it if every file
+still has the same size and modification time, so nothing is hashed again. It is used once: after a crash or a kill,
+everything is checked. `--no-resume` always checks.
+
+**`--proxy`.** Peers, HTTP(S) trackers and web seeds are reached through the SOCKS5 proxy, which also resolves their
+names. What cannot go through it is switched off: incoming connections, uTP, the DHT, UDP trackers, local discovery and
+UPnP. A magnet link therefore needs an HTTP(S) tracker. A password given on the command line is visible to other
+programs on this machine; the config file avoids that.
+
+**`--ip-filter`.** One entry per line: an address, `address/bits`, `from-to`, or a PeerGuardian or eMule blocklist
+line. The client does not start if a line cannot be read.
 
 ## The client
 

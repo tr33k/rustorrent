@@ -5,6 +5,14 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); version
 
 ## [Unreleased]
 
+### Client features
+- **Fast resume**: a clean stop is recorded and the next start skips the full check. `EngineConfig::fast_resume`;
+  on in the CLI (`--no-resume` to turn off).
+- **SOCKS5 proxy**: `EngineConfig::proxy`, `TlsConfig::proxy`, `rustorrent::proxy`, CLI `--proxy`.
+- **IP filter**: `EngineConfig::ip_filter`, `rustorrent::ipfilter`, CLI `--ip-filter`.
+- **Local peer discovery** (BEP 14), off by default: `EngineConfig::lsd`, `rustorrent::lsd`, CLI `--lsd`.
+- **Breaking:** new fields on `EngineConfig` and `TlsConfig`.
+
 ### Protocol support
 - **BitTorrent v2** (BEP 52): v2-only torrents and `btmh` magnet links, piece layers fetched and served with the hash
   messages, hybrid torrents (as v1, with padding files kept off the disk). `Metainfo::{v2, info_hash_v2}`,

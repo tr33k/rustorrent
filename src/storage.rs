@@ -231,6 +231,15 @@ impl FileStorage {
             pwrite(&*self.file(file, true)?, data, offset - span.offset)
         })
     }
+    /// Make the writes so far durable.
+    pub fn sync(&self) -> io::Result<()> {
+        let open: Vec<Arc<File>> = self.handles.lock().unwrap().map.values().cloned().collect();
+        // a handle opened read-only has nothing to flush, and Windows refuses to try
+        open.iter().try_for_each(|f| match f.sync_all() {
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Ok(()),
+            r => r,
+        })
+    }
     /// Delete the side file.
     pub fn delete_part_file(&self) {
         if let Some(p) = &self.part {

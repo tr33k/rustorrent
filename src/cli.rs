@@ -27,6 +27,13 @@ TRANSFER
                                peers on the internet can connect to us. Off by default
         --no-dht               Do not use the DHT
         --no-pex               Do not exchange peers with other peers
+        --proxy <URL>          socks5://[user:password@]host:port for every connection. Turns off
+                               what cannot go through it: incoming peers, uTP, DHT, UDP trackers
+        --lsd                  Find peers on your own network by announcing there (BEP 14).
+                               Off by default
+        --ip-filter <FILE>     Never connect to or accept peers in this blocklist (CIDR, ranges,
+                               PeerGuardian or eMule format)
+        --no-resume            Check every file at start-up, ignoring what the last run recorded
         --no-ipv6              IPv4 only: no IPv6 listener and no IPv6 DHT (BEP 32)
         --no-web-seeds         Do not download from the web servers a torrent lists
         --no-utp               TCP only: no uTP (BEP 29). By default both are used and the one that
@@ -244,6 +251,10 @@ pub struct Options {
     pub encryption: rustorrent::mse::Encryption,
     pub upnp: bool,
     pub pex: bool,
+    pub resume: bool,
+    pub lsd: bool,
+    pub proxy: Option<rustorrent::proxy::Proxy>,
+    pub ip_filter: Option<std::path::PathBuf>,
     pub ipv6: bool,
     pub web_seeds: bool,
     pub seed: bool,
@@ -455,6 +466,10 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Command, St
         encryption: rustorrent::mse::Encryption::Allow,
         upnp: false,
         pex: true,
+        resume: true,
+        lsd: false,
+        proxy: None,
+        ip_filter: None,
         ipv6: true,
         web_seeds: true,
         seed: false,
@@ -527,6 +542,10 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Command, St
                 };
             }
             "--no-pex" => o.pex = false,
+            "--proxy" => o.proxy = Some(value("--proxy")?.parse().map_err(|e| format!("invalid --proxy: {e}"))?),
+            "--lsd" => o.lsd = true,
+            "--ip-filter" => o.ip_filter = Some(value("--ip-filter")?.into()),
+            "--no-resume" => o.resume = false,
             "--no-ipv6" => o.ipv6 = false,
             "--no-web-seeds" => o.web_seeds = false,
             "--upnp" => o.upnp = true,

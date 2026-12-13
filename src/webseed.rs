@@ -71,13 +71,22 @@ struct Conn {
 }
 
 async fn connect(u: &HttpUrl, cfg: &Settings) -> Result<Conn, Fail> {
-    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((u.host.as_str(), u.port)).await?.collect();
-    if !cfg.allow_local && addrs.iter().any(|a| is_local_service(a.ip())) {
+    let proxy = cfg.tls.proxy.as_ref();
+    let addrs: Vec<SocketAddr> = match proxy {
+        Some(_) => Vec::new(),
+        None => tokio::net::lookup_host((u.host.as_str(), u.port)).await?.collect(),
+    };
+    let local = addrs.iter().any(|a| is_local_service(a.ip())) || proxy.is_some() && crate::proxy::names_local(&u.host);
+    if !cfg.allow_local && local {
         return Err(Fail::Never("the web seed is on this machine or its link".into()));
     }
-    let tcp = timeout(IO_TIMEOUT, TcpStream::connect(&addrs[..]))
-        .await
-        .map_err(|_| Fail::Retry("connect timed out".into()))??;
+    let reach = async {
+        match proxy {
+            Some(p) => p.connect(&u.host, u.port).await,
+            None => TcpStream::connect(&addrs[..]).await,
+        }
+    };
+    let tcp = timeout(IO_TIMEOUT, reach).await.map_err(|_| Fail::Retry("connect timed out".into()))??;
     let io: Box<dyn Stream> = if u.tls {
         #[cfg(feature = "https")]
         {

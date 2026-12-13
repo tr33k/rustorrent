@@ -21,6 +21,8 @@ You should get an acknowledgement; fixes are released with a changelog entry and
   connections per address.
 * Text from torrents, trackers, DHT nodes and routers is stripped of terminal control codes and direction overrides.
 * Trackers on this machine or its link are only ever asked to announce, and web seeds there are refused.
+* Behind a proxy, names are resolved by the proxy, and whatever cannot go through it is off rather than direct.
+* Local discovery ignores announcements from addresses outside private and link-local ranges.
 * Web seed data is checked against the torrent's hashes like any peer's.
 * The crate contains no `unsafe` code.
 

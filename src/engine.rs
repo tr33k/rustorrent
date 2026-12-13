@@ -119,6 +119,17 @@ pub struct EngineConfig {
     pub socket_buffer: u32,
     /// Threads used to hash-check existing data when a torrent is added.
     pub recheck_threads: usize,
+    /// Record what we have at a graceful shutdown or removal (in `.<info hash>.resume` beside the files), and
+    /// trust it on the next start instead of hashing everything, as long as no file has changed.
+    pub fast_resume: bool,
+    /// Make every outgoing connection through this SOCKS5 proxy. Whatever cannot go through it is switched off,
+    /// so that nothing goes around: incoming connections, uTP, the DHT, UDP trackers, local discovery and UPnP.
+    pub proxy: Option<crate::proxy::Proxy>,
+    /// Announce torrents to the local network and dial whoever announces ours there (BEP 14). Off by default.
+    pub lsd: Option<crate::lsd::LsdConfig>,
+    /// Peers at these addresses are neither dialed nor accepted. Trackers, DHT nodes and web seeds are not
+    /// covered.
+    pub ip_filter: Option<Arc<crate::ipfilter::IpFilter>>,
     pub connect_timeout: Duration,
     /// Port to tell trackers about. Default: the listen port (0 if not listening).
     /// Set it when a router forwards a different external port to you.
@@ -177,6 +188,10 @@ impl Default for EngineConfig {
             web_seeds_local: false,
             socket_buffer: 1 << 20,
             recheck_threads: 4,
+            fast_resume: false,
+            ip_filter: None,
+            lsd: None,
+            proxy: None,
             connect_timeout: Duration::from_secs(10),
             announce_port: None,
             tracker_min_interval: Duration::from_secs(30),
@@ -587,6 +602,8 @@ struct Inner {
     shutdown: watch::Sender<bool>,
     slots: Arc<Semaphore>,
     dht: Option<Dht>,
+    /// Wakes the local-discovery loop when a torrent is added.
+    lsd_kick: tokio::sync::Notify,
     /// The IPv6 node, with a routing table of its own.
     dht6: Option<Dht>,
     /// The IPv6 TCP listener's address, and the uTP socket beside it.
@@ -610,6 +627,10 @@ impl Inner {
             .into_iter()
             .flatten()
             .find(|u| u.local_addr().is_ok_and(|a| a.is_ipv4() == addr.is_ipv4()))
+    }
+
+    fn blocked(&self, ip: IpAddr) -> bool {
+        self.cfg.ip_filter.as_ref().is_some_and(|f| f.blocks(ip))
     }
 
     fn dhts(&self) -> impl Iterator<Item = &Dht> {
@@ -715,7 +736,16 @@ impl fmt::Debug for TorrentHandle {
 
 impl Engine {
     /// Create an engine and, if `cfg.listen` is set, start accepting inbound peers.
-    pub async fn start(cfg: EngineConfig) -> Result<Engine, EngineError> {
+    pub async fn start(mut cfg: EngineConfig) -> Result<Engine, EngineError> {
+        if cfg.proxy.is_some() {
+            if cfg.utp == UtpMode::Only {
+                let why = "uTP cannot go through a SOCKS5 proxy";
+                return Err(EngineError::Io(io::Error::new(io::ErrorKind::InvalidInput, why)));
+            }
+            (cfg.listen, cfg.utp, cfg.ipv6) = (None, UtpMode::Off, false);
+            (cfg.dht, cfg.lsd, cfg.upnp) = (None, None, None);
+        }
+        cfg.tracker_tls.proxy = cfg.proxy.clone();
         let listener = match cfg.listen.filter(|_| cfg.utp != UtpMode::Only) {
             Some(addr) => {
                 let sock = if addr.is_ipv4() { TcpSocket::new_v4()? } else { TcpSocket::new_v6()? };
@@ -773,6 +803,7 @@ impl Engine {
             local_addr,
             shutdown: watch::channel(false).0,
             dht,
+            lsd_kick: tokio::sync::Notify::new(),
             dht6: six.dht,
             local_addr6: six.local_addr,
             utp6: six.utp,
@@ -794,6 +825,12 @@ impl Engine {
                     let _guard = guard;
                     map_ports(inner, upnp, ports).await;
                 });
+            }
+        }
+        if let Some(lsd) = inner.cfg.lsd.clone() {
+            // a busy port only costs us local discovery
+            if let Ok(sock) = crate::lsd::open(&lsd) {
+                tokio::spawn(lsd_loop(inner.clone(), lsd, sock));
             }
         }
         for l in [listener, six.listener].into_iter().flatten() {
@@ -932,7 +969,7 @@ impl Engine {
             }
             map.insert(hash, entry.clone());
         }
-        tokio::spawn(initialise(entry.clone(), self.inner.cfg.recheck_threads));
+        tokio::spawn(initialise(entry.clone(), self.inner.cfg.recheck_threads, self.inner.cfg.fast_resume));
         self.inner.tracker_loops.send_modify(|n| *n += 1);
         let guard = TrackerLoopGuard(self.inner.clone());
         let (inner, e) = (self.inner.clone(), entry.clone());
@@ -941,6 +978,7 @@ impl Engine {
             tracker_loop(inner, e).await;
         });
         tokio::spawn(seed_loop(self.inner.clone(), entry.clone()));
+        self.inner.lsd_kick.notify_one();
         for dht in self.inner.dhts() {
             tokio::spawn(dht_loop(self.inner.clone(), entry.clone(), dht.clone()));
         }
@@ -1028,6 +1066,8 @@ impl Engine {
             })
             .await
             .map_err(|_| io::Error::other("delete task failed"))??;
+        } else if self.inner.cfg.fast_resume {
+            let _ = tokio::task::spawn_blocking(move || save_resume(&entry)).await;
         }
         Ok(())
     }
@@ -1054,6 +1094,10 @@ impl Engine {
         self.shutdown();
         let mut rx = self.inner.tracker_loops.subscribe();
         let all_told = tokio::time::timeout(grace, rx.wait_for(|n| *n == 0)).await.is_ok();
+        if self.inner.cfg.fast_resume {
+            let entries: Vec<_> = self.inner.torrents.lock().unwrap().values().cloned().collect();
+            let _ = tokio::task::spawn_blocking(move || entries.iter().for_each(|e| save_resume(e))).await;
+        }
         all_told
     }
 }
@@ -1670,6 +1714,71 @@ async fn pex_loop(inner: Arc<Inner>, e: Arc<Entry>) {
     }
 }
 
+/// Local peer discovery (BEP 14) for every torrent that may use it.
+async fn lsd_loop(inner: Arc<Inner>, cfg: crate::lsd::LsdConfig, sock: tokio::net::UdpSocket) {
+    let mut down = inner.shutdown.subscribe();
+    let cookie: String = inner.peer_id[12..].iter().map(|b| format!("{b:02x}")).collect();
+    let port = inner.cfg.announce_port.unwrap_or_else(|| inner.local_addr.map_or(0, |a| a.port()));
+    let mut next = tokio::time::Instant::now() + cfg.interval;
+    // who has been answered lately, so that two clients do not answer each other for ever
+    let mut answered: HashMap<([u8; 20], SocketAddr), tokio::time::Instant> = HashMap::new();
+    let mut buf = [0u8; 1500];
+    loop {
+        tokio::select! {
+            // the only value it ever takes after the first is "shutting down"
+            _ = down.changed() => return,
+            () = tokio::time::sleep_until(next) => {
+                next = tokio::time::Instant::now() + cfg.interval;
+                let hashes: Vec<[u8; 20]> = inner
+                    .torrents
+                    .lock()
+                    .unwrap()
+                    .values()
+                    .filter(|e| !e.private && e.accepting())
+                    .map(|e| e.t.info_hash)
+                    .collect();
+                if port != 0 {
+                    for some in hashes.chunks(crate::lsd::MAX_HASHES) {
+                        let m = crate::lsd::announcement(cfg.send_to, port, some, &cookie);
+                        let _ = sock.send_to(&m, cfg.send_to).await;
+                    }
+                }
+            }
+            // a moment's grace, so that torrents added together go in one announcement
+            () = inner.lsd_kick.notified() => {
+                next = next.min(tokio::time::Instant::now() + Duration::from_millis(200));
+            }
+            r = sock.recv_from(&mut buf) => {
+                let Ok((n, from)) = r else {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                };
+                if !crate::lsd::is_local(from.ip()) {
+                    continue;
+                }
+                let Some(a) = crate::lsd::parse(&buf[..n]) else { continue };
+                if a.cookie.as_deref() == Some(cookie.as_str()) {
+                    continue;
+                }
+                let peer = SocketAddr::new(from.ip(), a.port);
+                for hash in a.hashes {
+                    let found = inner.torrents.lock().unwrap().get(&hash).cloned();
+                    let Some(e) = found.filter(|e| !e.private && e.accepting()) else { continue };
+                    e.known.lock().unwrap().insert(peer);
+                    dial(&inner, &e, peer);
+                    // a newcomer should hear of us now, not at our next round
+                    let now = tokio::time::Instant::now();
+                    answered.retain(|_, t| now.duration_since(*t) < Duration::from_secs(60));
+                    if port != 0 && answered.len() < 1000 && answered.insert((hash, peer), now).is_none() {
+                        let m = crate::lsd::announcement(cfg.send_to, port, &[hash], &cookie);
+                        let _ = sock.send_to(&m, cfg.send_to).await;
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Downloads from one web seed whenever the torrent is running and wants pieces.
 async fn web_seed_loop(inner: Arc<Inner>, e: Arc<Entry>, settings: webseed::Settings) {
     let mut stop = e.stop.subscribe();
@@ -1896,7 +2005,30 @@ async fn discover_metadata(inner: &Arc<Inner>, m: &Magnet) -> Result<(Fetched, V
     }
 }
 
-async fn initialise(e: Arc<Entry>, threads: usize) {
+/// The record of [`EngineConfig::fast_resume`] and the files it vouches for.
+fn resume_paths(e: &Entry) -> (PathBuf, Vec<PathBuf>) {
+    let hex: String = e.t.info_hash.iter().map(|b| format!("{b:02x}")).collect();
+    let layout = e.t.disk.layout();
+    let mut files: Vec<PathBuf> = layout.files.iter().filter(|f| !f.pad).map(|f| e.root.join(&f.path)).collect();
+    files.push(e.root.join(format!(".{hex}.parts")));
+    (e.root.join(format!(".{hex}.resume")), files)
+}
+
+/// Write the resume record, if this torrent got far enough to have one. Blocking; ends all writing to it.
+fn save_resume(e: &Entry) {
+    if !*e.ready.borrow() || e.error.lock().unwrap().is_some() {
+        return;
+    }
+    e.t.disk.close(); // nothing may change the files once their times are noted
+    let have = e.t.have_snapshot();
+    if have.count_ones() == 0 || e.t.disk.storage().sync().is_err() {
+        return;
+    }
+    let (record, files) = resume_paths(e);
+    let _ = crate::resume::save(&record, &e.t.info_hash, &have, &files);
+}
+
+async fn initialise(e: Arc<Entry>, threads: usize, fast: bool) {
     let e2 = e.clone();
     let r = tokio::task::spawn_blocking(move || -> io::Result<()> {
         // a file wanted now may have been skipped last time
@@ -1908,7 +2040,11 @@ async fn initialise(e: Arc<Entry>, threads: usize) {
         }
         // Nothing on disk yet? Skip the (otherwise pointless) check.
         if e2.t.disk.storage().has_part_data() || e2.files.iter().any(|f| e2.root.join(f).exists()) {
-            let have = e2.t.disk.recheck(threads);
+            let saved = fast.then(|| {
+                let (record, files) = resume_paths(&e2);
+                crate::resume::take(&record, &e2.t.info_hash, e2.t.disk.num_pieces(), &files)
+            });
+            let have = saved.flatten().unwrap_or_else(|| e2.t.disk.recheck(threads));
             e2.t.mark_have(&have);
         }
         e2.t.disk.storage().prepare()
@@ -1943,7 +2079,7 @@ fn configure(sock: &TcpSocket, cfg: &EngineConfig) {
 }
 
 fn dial(inner: &Arc<Inner>, e: &Arc<Entry>, addr: SocketAddr) {
-    if !e.accepting() || *inner.shutdown.borrow() {
+    if !e.accepting() || *inner.shutdown.borrow() || inner.blocked(addr.ip()) {
         return;
     }
     {
@@ -2060,8 +2196,15 @@ impl AsyncWrite for PeerIo {
 /// Open a connection to a peer: TCP and uTP side by side (see [`UtpMode`]); the first to connect wins and the
 /// other attempt is dropped.
 async fn connect_peer(inner: &Arc<Inner>, addr: SocketAddr) -> Option<PeerIo> {
+    if inner.blocked(addr.ip()) {
+        return None;
+    }
     let ct = inner.cfg.connect_timeout;
     let tcp = async {
+        if let Some(p) = &inner.cfg.proxy {
+            let s = timeout(ct, p.connect(&addr.ip().to_string(), addr.port())).await.ok()?.ok()?;
+            return Some(PeerIo::Tcp(s));
+        }
         let sock = if addr.is_ipv4() { TcpSocket::new_v4() } else { TcpSocket::new_v6() }.ok()?;
         configure(&sock, &inner.cfg);
         let s = timeout(ct, sock.connect(addr)).await.ok()?.ok()?;
@@ -2193,6 +2336,9 @@ impl Drop for FromAddress {
 }
 
 async fn inbound(inner: Arc<Inner>, sock: PeerIo, remote: Option<SocketAddr>) -> Option<()> {
+    if remote.is_some_and(|a| inner.blocked(a.ip())) {
+        return None;
+    }
     let _share = match remote {
         Some(a) => Some(FromAddress::take(&inner, a.ip())?),
         None => None,

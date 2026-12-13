@@ -46,6 +46,9 @@ rustorrent --files 2,4-6 --first 2 x.torrent   # cherry-pick, file 2 first
 rustorrent --sequential x.torrent              # watch while it downloads
 rustorrent -d 2m -u 500k a.torrent b.torrent   # shared speed limits
 rustorrent --encryption require x.torrent      # no plaintext peers
+rustorrent --proxy socks5://host:1080 x.torrent # everything through a proxy
+rustorrent --ip-filter block.txt x.torrent     # refuse listed addresses
+rustorrent --lsd x.torrent                     # find peers on your own network
 rustorrent --seed-ratio 2 x.torrent            # give back, then quit
 rustorrent --ui json x.torrent | jq .          # pipe it somewhere
 ```
@@ -63,6 +66,7 @@ All flags, the dashboard legend, runtime commands and the JSON stream: **[docs/C
 | 10 | extension protocol | ✅ |
 | 11 | peer exchange | ✅ |
 | 12 | multi-tracker tiers | ✅ |
+| 14 | local peer discovery | ✅ |
 | 15 | UDP trackers | ✅ |
 | 19 | web seeds | ✅ |
 | 23 | compact peer lists | ✅ |
@@ -70,7 +74,7 @@ All flags, the dashboard legend, runtime commands and the JSON stream: **[docs/C
 | 29 | uTP with LEDBAT + selective acks | ✅ |
 | 32 | IPv6 DHT and listener | ✅ |
 | 52 | BitTorrent v2 (hybrid torrents join the v1 swarm) | ✅ |
-|  — | MSE/PE encryption · HTTPS trackers · UPnP | ✅ |
+|  — | MSE/PE encryption · HTTPS trackers · UPnP · SOCKS5 proxy · IP filter · fast resume | ✅ |
 
 ## Under the hood
 
@@ -123,7 +127,8 @@ Everything off the wire is treated as hostile. The code has had no independent a
 * Peers, trackers, the DHT and web seed URLs can make the client connect to any address, including ones on your local network.
   Only tracker and web seed requests to this machine and its link are restricted.
 * uTP and DHT run over UDP: forged openings can occupy slots briefly, and DHT replies are not rate-limited.
-* Encryption hides the protocol, not you. Peers see your IP address.
+* Encryption hides the protocol, not you. Peers see your IP address unless you use `--proxy`.
+* The IP filter covers peers only, not trackers, DHT nodes or web seeds.
 * Windows will not warn before running a downloaded file.
 
 Reporting: [SECURITY.md](SECURITY.md).

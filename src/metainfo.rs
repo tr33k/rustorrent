@@ -149,8 +149,10 @@ impl<'a> Metainfo<'a> {
 
         // the engine keeps data for skipped files in `.<info hash>.parts`; no torrent may write there
         let side_file = |p: &String| {
-            let hex =
-                p.strip_prefix('.').and_then(|p| p.to_ascii_lowercase().strip_suffix(".parts").map(str::to_owned));
+            let hex = p.strip_prefix('.').and_then(|p| {
+                let p = p.to_ascii_lowercase();
+                [".parts", ".resume", ".resume-new"].iter().find_map(|end| p.strip_suffix(end).map(str::to_owned))
+            });
             hex.is_some_and(|h| h.len() == 40 && h.bytes().all(|b| b.is_ascii_hexdigit()))
         };
         if files.iter().any(|f| f.path.first().is_some_and(side_file)) {

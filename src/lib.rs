@@ -42,6 +42,7 @@
 //! | [`choker`], [`limiter`], [`seeding`] | tit-for-tat unchoking with an optimistic slot; token buckets; stop-seeding rules |
 //! | [`tracker`], [`dht`], [`pex`], [`ext`], [`magnet`] | peer discovery and the extension protocol |
 //! | [`webseed`], [`merkle`] | downloading from web servers (BEP 19); the v2 hash trees (BEP 52) |
+//! | [`lsd`], [`proxy`], [`ipfilter`] | local peer discovery (BEP 14), SOCKS5, address blocklists |
 //! | [`engine`] | ties it together; the API most programs want |
 //!
 //! `docs/ARCHITECTURE.md` in the repository explains how the pieces cooperate and why they are shaped this way.
@@ -52,7 +53,9 @@ pub mod dht;
 pub mod disk;
 pub mod engine;
 pub mod ext;
+pub mod ipfilter;
 pub mod limiter;
+pub mod lsd;
 pub mod magnet;
 pub mod merkle;
 pub mod metainfo;
@@ -61,6 +64,8 @@ mod partfile;
 pub mod peer;
 pub mod pex;
 pub mod picker;
+pub mod proxy;
+mod resume;
 pub mod seeding;
 mod sha256;
 pub mod stats;

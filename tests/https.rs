@@ -112,7 +112,7 @@ fn answer(peers: Vec<SocketAddr>) -> Handler {
     Arc::new(move |_| http_ok(&peers_body(&peers)))
 }
 fn roots(certs: &[&[u8]]) -> TlsConfig {
-    TlsConfig { extra_roots: certs.iter().map(|c| c.to_vec()).collect() }
+    TlsConfig { extra_roots: certs.iter().map(|c| c.to_vec()).collect(), ..Default::default() }
 }
 const WAIT: Duration = Duration::from_secs(10);
 fn peer(port: u16) -> SocketAddr {

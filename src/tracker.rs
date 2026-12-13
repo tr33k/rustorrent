@@ -23,6 +23,9 @@ pub struct TlsConfig {
     /// Extra trusted root certificates (PEM or DER), added to the system's own. Use for a tracker
     /// run with a private certificate authority. Verification is never switched off.
     pub extra_roots: Vec<Vec<u8>>,
+    /// Reach HTTP(S) trackers and web seeds through this proxy. UDP trackers are then not used. The engine sets
+    /// this from `EngineConfig::proxy`.
+    pub proxy: Option<crate::proxy::Proxy>,
 }
 
 /// Largest HTTP response we will buffer.
@@ -135,6 +138,8 @@ pub async fn announce_with(
         Some("https") if cfg!(feature = "https") => {
             timeout(limit, http_announce(url, p, tls)).await.map_err(|_| TrackerError::Timeout)?
         }
+        // sending it directly would give away the address the proxy is there to hide
+        Some("udp") if tls.proxy.is_some() => Err(TrackerError::Unsupported("udp trackers through a proxy".into())),
         Some("udp") => udp_announce(url, p, limit).await,
         Some(other) => Err(TrackerError::Unsupported(other.to_string())),
         None => Err(TrackerError::BadUrl(url.chars().take(80).collect())),
@@ -448,12 +453,21 @@ async fn http_announce(url: &str, p: &AnnounceParams, tls_cfg: &TlsConfig) -> Re
             USER_AGENT
         );
         // resolved once, so the address that was checked is the one connected to
-        let addrs: Vec<SocketAddr> = tokio::net::lookup_host((u.host.as_str(), u.port)).await?.collect();
+        // through a proxy the name is the proxy's to resolve
+        let addrs: Vec<SocketAddr> = match &tls_cfg.proxy {
+            Some(_) => Vec::new(),
+            None => tokio::net::lookup_host((u.host.as_str(), u.port)).await?.collect(),
+        };
         let path = u.target.split('?').next().unwrap_or("");
-        if addrs.iter().any(|a| is_local_service(a.ip())) && !path.ends_with("/announce") {
+        let local = addrs.iter().any(|a| is_local_service(a.ip()))
+            || tls_cfg.proxy.is_some() && crate::proxy::names_local(&u.host);
+        if local && !path.ends_with("/announce") {
             return Err(TrackerError::Unsupported("a local tracker whose path does not end in /announce".into()));
         }
-        let mut tcp = TcpStream::connect(&addrs[..]).await?;
+        let mut tcp = match &tls_cfg.proxy {
+            Some(p) => p.connect(&u.host, u.port).await?,
+            None => TcpStream::connect(&addrs[..]).await?,
+        };
         let raw = if u.tls {
             #[cfg(feature = "https")]
             {

@@ -16,6 +16,7 @@ use rustorrent::dht::DhtConfig;
 use rustorrent::engine::{
     AddOptions, Engine, EngineConfig, EngineError, PortMapping, State, TorrentHandle, TorrentStats,
 };
+use rustorrent::ipfilter::IpFilter;
 use rustorrent::metainfo::Metainfo;
 use rustorrent::peer::PeerConfig;
 use rustorrent::picker::Priority;
@@ -773,7 +774,23 @@ async fn run(o: Options) -> ExitCode {
             }
         }
     }
+    let ip_filter = match &o.ip_filter {
+        Some(path) => {
+            let read = std::fs::read_to_string(path).map_err(|e| e.to_string());
+            match read.and_then(|t| IpFilter::parse(&t).map_err(|n| format!("line {n} is not an address range"))) {
+                Ok(f) => Some(std::sync::Arc::new(f)),
+                // running unfiltered when a filter was asked for would be the worst answer
+                Err(e) => {
+                    out.err(&format!("cannot read {}: {e}", path.display()));
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        None => None,
+    };
     let mut cfg = EngineConfig {
+        ip_filter,
+        proxy: o.proxy.clone(),
         tracker_tls: tls,
         listen: o.port.map(|p| SocketAddr::from(([0, 0, 0, 0], p))),
         peer: PeerConfig {
@@ -790,6 +807,8 @@ async fn run(o: Options) -> ExitCode {
         utp: o.utp,
         encryption: o.encryption,
         web_seeds: o.web_seeds,
+        fast_resume: o.resume,
+        lsd: o.lsd.then(Default::default),
         ipv6: o.ipv6,
         upnp: o.upnp.then(UpnpConfig::default),
         seed_policy: o.seed_policy(),
