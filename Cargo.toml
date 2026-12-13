@@ -1,0 +1,48 @@
+[package]
+name = "rustorrent"
+version = "0.1.0"
+edition = "2021"
+description = "A fast, async BitTorrent engine and library: tracker/DHT/PEX/magnet, choking, rate limits, endgame, per-peer stats"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/tr33k/rustorrent"
+readme = "README.md"
+authors = ["rustorrent contributors"]
+keywords = ["bittorrent", "torrent", "p2p", "tokio", "dht"]
+categories = ["network-programming", "asynchronous", "command-line-utilities"]
+exclude = ["/.github", "/scripts", "/justfile"]
+
+[dependencies]
+sha1 = "0.10"
+# Only for the UDP socket buffer sizes uTP needs; already in the tree as a dependency of tokio.
+socket2 = "0.5"
+tokio = { version = "=1.43.1", features = ["rt", "rt-multi-thread", "net", "io-util", "time", "sync", "macros", "signal"] }
+# HTTPS trackers use the operating system's TLS stack (SChannel on Windows, Security.framework on macOS,
+# OpenSSL on Linux): no bundled crypto, and the system's trusted roots apply.
+native-tls = { version = "0.2", optional = true }
+tokio-native-tls = { version = "0.3", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+# Never used directly: this pin only steers resolution. Newer schannel releases need `dlltool` (and so an
+# assembler) to build on the windows-gnu toolchain, the same reason tokio is pinned above. It can be
+# dropped on the MSVC toolchain or where binutils is installed.
+schannel = { version = "=0.1.27", optional = true }
+
+[features]
+default = ["https"]
+# HTTPS trackers. Without it an `https://` tracker is reported as unsupported.
+https = ["dep:native-tls", "dep:tokio-native-tls", "dep:schannel"]
+# Count hot-path events (see `stats`); off by default so release builds pay nothing.
+stats = []
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+# the hot path passes many small arguments around on purpose; splitting them into structs costs more than it clarifies
+too_many_arguments = "allow"
+type_complexity = "allow"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"

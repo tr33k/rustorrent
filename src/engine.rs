@@ -1,0 +1,2114 @@
+//! The `Engine`: owns many torrents, accepts inbound peers, dials outbound peers.
+//!
+//! ```no_run
+//! # async fn demo() -> Result<(), rustorrent::engine::EngineError> {
+//! use rustorrent::engine::{Engine, EngineConfig};
+//! let engine = Engine::start(EngineConfig { listen: Some("0.0.0.0:6881".parse().unwrap()), ..Default::default() }).await?;
+//! let bytes = std::fs::read("example.torrent").unwrap();
+//! let torrent = engine.add_torrent(&bytes, "downloads").await?;
+//! torrent.add_peer("203.0.113.7:6881".parse().unwrap());
+//! torrent.wait_complete().await;
+//! # Ok(()) }
+//! ```
+use crate::dht::{Announced, Dht, DhtConfig};
+use crate::ext::fetch_metadata_from;
+use crate::magnet::{self, Magnet};
+use crate::metainfo::{self, Metainfo};
+use crate::mse::{self, Encryption, Secured};
+use crate::peer::{accept_peer_with, greet, read_handshake, run_greeted, PeerConfig, PeerError};
+use crate::picker::{PieceState, Priority};
+use crate::seeding::{SeedPolicy, SeedProgress, StopReason};
+use crate::storage::{FileStorage, Layout};
+use crate::torrent::{flag, generate_peer_id, Limits, Torrent};
+use crate::tracker::{AnnounceParams, Event, TrackerList};
+use crate::upnp::{Gateway, Protocol, UpnpConfig, UpnpError};
+use crate::utp::{UtpConfig, UtpSocket, UtpStream};
+use crate::wire::Handshake;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fmt;
+use std::io;
+use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
+use tokio::sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore};
+use tokio::task::JoinSet;
+use tokio::time::timeout;
+
+#[derive(Debug)]
+pub enum EngineError {
+    Metainfo(metainfo::Error),
+    Io(io::Error),
+    /// A torrent with the same info-hash is already loaded.
+    Duplicate,
+    NotFound,
+    /// Unusable magnet link.
+    Magnet(String),
+    /// Could not obtain the torrent's metadata from the swarm.
+    Metadata(String),
+    /// A choice of files that cannot be applied.
+    Selection(String),
+}
+impl fmt::Display for EngineError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            EngineError::Metainfo(e) => write!(f, "bad torrent: {e}"),
+            EngineError::Io(e) => write!(f, "i/o error: {e}"),
+            EngineError::Duplicate => write!(f, "torrent already added"),
+            EngineError::NotFound => write!(f, "no such torrent"),
+            EngineError::Magnet(m) => write!(f, "bad magnet link: {m}"),
+            EngineError::Metadata(m) => write!(f, "metadata unavailable: {m}"),
+            EngineError::Selection(m) => write!(f, "file selection: {m}"),
+        }
+    }
+}
+impl std::error::Error for EngineError {}
+impl From<io::Error> for EngineError {
+    fn from(e: io::Error) -> Self {
+        EngineError::Io(e)
+    }
+}
+impl From<metainfo::Error> for EngineError {
+    fn from(e: metainfo::Error) -> Self {
+        EngineError::Metainfo(e)
+    }
+}
+
+/// Which transports the engine uses to reach peers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UtpMode {
+    /// TCP only.
+    Off,
+    /// Listen on both and dial TCP and uTP together: TCP gets a head start, uTP joins after a moment (or at once if
+    /// TCP is refused), and whichever connects first is used. The default.
+    #[default]
+    Auto,
+    /// No TCP at all: neither listening nor dialing. For networks that block TCP, and for testing. The listen
+    /// address then names the UDP socket (port 0 = any, see [`Engine::utp_addr`]).
+    Only,
+}
+
+/// How long TCP has to connect before a uTP attempt starts alongside it.
+const UTP_HEAD_START: Duration = Duration::from_millis(750);
+
+#[derive(Debug, Clone)]
+pub struct EngineConfig {
+    /// Address to accept inbound peers on. `None` = outbound connections only.
+    pub listen: Option<SocketAddr>,
+    pub peer: PeerConfig,
+    pub max_peers_per_torrent: usize,
+    /// Total simultaneous peer connections across all torrents.
+    pub max_connections: usize,
+    /// Connections accepted from one address at a time, so that one host cannot take every slot.
+    pub max_inbound_per_ip: usize,
+    /// Send/receive buffer for peer sockets. ~1 MiB measurably helps deep request windows.
+    pub socket_buffer: u32,
+    /// Threads used to hash-check existing data when a torrent is added.
+    pub recheck_threads: usize,
+    pub connect_timeout: Duration,
+    /// Port to tell trackers about. Default: the listen port (0 if not listening).
+    /// Set it when a router forwards a different external port to you.
+    pub announce_port: Option<u16>,
+    /// Never announce more often than this, whatever a tracker asks for.
+    pub tracker_min_interval: Duration,
+    /// Wait after every tracker failed (doubles per failure up to `tracker_max_retry`).
+    pub tracker_retry: Duration,
+    pub tracker_max_retry: Duration,
+    /// Per-tracker request timeout.
+    pub tracker_timeout: Duration,
+    /// Extra trusted certificates for HTTPS trackers (a private tracker's own CA). Certificates and
+    /// host names are always verified, against the system's trusted roots plus these.
+    pub tracker_tls: crate::tracker::TlsConfig,
+    /// Peers requested per announce.
+    pub tracker_num_want: u32,
+    /// Run a DHT node (BEP 5). `None` = trackers and manual peers only.
+    pub dht: Option<DhtConfig>,
+    /// How often to refresh DHT peers and re-announce once peers were found.
+    pub dht_interval: Duration,
+    /// Retry delay while the DHT has produced nothing yet.
+    pub dht_retry: Duration,
+    /// Total download / upload speed limit in bytes per second across all torrents (`None` = unlimited).
+    /// Changeable later with [`Engine::set_download_limit`] / [`Engine::set_upload_limit`].
+    pub download_limit: Option<u64>,
+    pub upload_limit: Option<u64>,
+    /// Give up on a magnet link's metadata after this long.
+    pub metadata_timeout: Duration,
+    /// Peers asked for metadata at the same time.
+    pub metadata_fetchers: usize,
+    /// When a torrent that has completed stops seeding on its own. The default seeds until told otherwise;
+    /// change one torrent with [`TorrentHandle::set_seed_policy`].
+    pub seed_policy: SeedPolicy,
+    /// How often the seeding rules are checked (and seeding/idle time measured).
+    pub seed_check_interval: Duration,
+    /// Whether to use uTP (BEP 29) besides TCP. Its UDP socket uses the listen port, and shares it with the DHT
+    /// when both are bound to the same address.
+    pub utp: UtpMode,
+    pub utp_config: UtpConfig,
+    /// Ask the router to forward our ports (UPnP) while the engine runs. Off unless set: it changes
+    /// the router's settings. The mappings are removed by [`Engine::shutdown_graceful`].
+    pub upnp: Option<UpnpConfig>,
+    /// Protocol encryption (MSE/PE) on peer connections. See [`Encryption`].
+    pub encryption: Encryption,
+}
+impl Default for EngineConfig {
+    fn default() -> Self {
+        EngineConfig {
+            listen: None,
+            peer: PeerConfig::default(),
+            max_peers_per_torrent: 50,
+            max_connections: 200,
+            max_inbound_per_ip: 16,
+            socket_buffer: 1 << 20,
+            recheck_threads: 4,
+            connect_timeout: Duration::from_secs(10),
+            announce_port: None,
+            tracker_min_interval: Duration::from_secs(30),
+            tracker_retry: Duration::from_secs(30),
+            tracker_max_retry: Duration::from_secs(15 * 60),
+            tracker_timeout: Duration::from_secs(15),
+            tracker_tls: Default::default(),
+            tracker_num_want: 50,
+            dht: None,
+            download_limit: None,
+            upload_limit: None,
+            dht_interval: Duration::from_secs(15 * 60),
+            dht_retry: Duration::from_secs(20),
+            metadata_timeout: Duration::from_secs(120),
+            metadata_fetchers: 4,
+            seed_policy: SeedPolicy::NONE,
+            seed_check_interval: Duration::from_secs(1),
+            utp: UtpMode::Auto,
+            utp_config: UtpConfig::default(),
+            upnp: None,
+            encryption: Encryption::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum State {
+    /// Hash-checking existing files.
+    Checking,
+    Downloading,
+    Seeding,
+    Paused,
+    /// Done: the seeding policy stopped it (see `TorrentStats::stop_reason`). `resume()` starts it again.
+    Finished,
+    /// See `TorrentStats::error`.
+    Error,
+}
+
+#[derive(Debug, Clone)]
+pub struct TorrentStats {
+    pub name: String,
+    pub state: State,
+    pub pieces_have: usize,
+    pub pieces_total: usize,
+    pub bytes_done: u64,
+    /// Size of what is being downloaded: the pieces of the wanted files (the whole torrent
+    /// when every file is wanted).
+    pub bytes_total: u64,
+    /// Size of the whole torrent.
+    pub torrent_size: u64,
+    /// Payload bytes received / sent since this torrent was added.
+    pub downloaded: u64,
+    pub uploaded: u64,
+    pub peers: usize,
+    pub error: Option<String>,
+    /// Outcome of the most recent tracker announce (`None` until one has been attempted).
+    pub tracker: Option<TrackerStatus>,
+    /// Peers returned by the most recent DHT lookup (0 if the DHT is off or the torrent is private).
+    pub dht_peers: usize,
+    /// Peers we currently let download from us.
+    pub peers_unchoked: usize,
+    /// Peers that unchoked us but stopped delivering (anti-snubbing).
+    pub peers_snubbed: usize,
+    /// Every missing piece is already being fetched, so the last ones are fetched from several peers at once.
+    pub endgame: bool,
+    /// Payload bytes received twice (endgame duplicates that lost the race).
+    pub wasted: u64,
+    /// Peers other peers told us about (PEX) and that we accepted for dialing.
+    pub peers_from_pex: u64,
+    /// Why the seeding policy stopped this torrent, if it did (the state is then `Finished`).
+    pub stop_reason: Option<StopReason>,
+    /// Time spent seeding since completion (only while running).
+    pub seeding_time: Duration,
+    /// Uploaded bytes over the torrent's size: how many times the whole torrent has been shared.
+    pub share_ratio: f64,
+    /// Recent transfer speeds in bytes per second (payload only).
+    pub download_rate: u64,
+    pub upload_rate: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct TrackerStatus {
+    /// The tracker that answered (or, on failure, the last one tried is not recorded).
+    pub url: Option<String>,
+    /// `None` = success.
+    pub error: Option<String>,
+    pub seeders: Option<u32>,
+    pub leechers: Option<u32>,
+    pub peers_returned: usize,
+    pub announces: u32,
+}
+
+/// The state of the router's port forwarding.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum PortMapping {
+    /// Not asked for, or nothing to forward because we do not listen.
+    #[default]
+    Off,
+    Searching,
+    Mapped {
+        /// The router's internet-side address, if it says.
+        external_ip: Option<IpAddr>,
+        ports: Vec<(Protocol, u16)>,
+        /// The router would not give a lease, so these stay until removed: if the process is
+        /// killed they are left behind.
+        permanent: bool,
+    },
+    /// Why not; it is tried again later.
+    Failed(String),
+}
+
+/// What to forward: the TCP listener, and the UDP sockets uTP and the DHT use.
+fn forwarded_ports(inner: &Inner) -> Vec<(Protocol, u16)> {
+    let mut ports = Vec::new();
+    if inner.cfg.listen.is_none() {
+        return ports;
+    }
+    if inner.cfg.utp != UtpMode::Only {
+        ports.extend(inner.local_addr.map(|a| (Protocol::Tcp, a.port())));
+    }
+    let utp = inner.utp.as_ref().and_then(|u| u.local_addr().ok()).map(|a| a.port());
+    let dht = inner.dht.as_ref().map(|d| d.local_addr().port());
+    for port in [utp, dht].into_iter().flatten() {
+        if !ports.contains(&(Protocol::Udp, port)) {
+            ports.push((Protocol::Udp, port));
+        }
+    }
+    ports
+}
+
+/// Forward `ports`, renewing until the engine shuts down, then remove what was added. Requests to
+/// the router are never abandoned half way, so we always know what there is to remove.
+async fn map_ports(inner: Arc<Inner>, cfg: UpnpConfig, ports: Vec<(Protocol, u16)>) {
+    let mut down = inner.shutdown.subscribe();
+    let mut gateway: Option<Gateway> = None;
+    let mut added: Vec<(Protocol, u16)> = Vec::new();
+    let mut lease = cfg.lease;
+    while !*down.borrow() {
+        if gateway.is_none() {
+            let found = tokio::select! {
+                r = Gateway::discover(&cfg) => r,
+                _ = down.wait_for(|s| *s) => break,
+            };
+            match found {
+                Ok(g) => gateway = Some(g),
+                Err(e) => {
+                    inner.port_mapping.send_replace(PortMapping::Failed(e.to_string()));
+                }
+            }
+        }
+        let mut wait = cfg.retry;
+        if let Some(g) = &gateway {
+            let mut failure = None;
+            for &(protocol, port) in &ports {
+                if *down.borrow() {
+                    break;
+                }
+                let mut result = g.add(protocol, port, lease).await;
+                // 725: only permanent leases are supported
+                if matches!(result, Err(UpnpError::Refused(725, _))) {
+                    lease = Duration::ZERO;
+                    result = g.add(protocol, port, lease).await;
+                }
+                match result {
+                    Ok(()) if added.contains(&(protocol, port)) => {}
+                    Ok(()) => added.push((protocol, port)),
+                    Err(e) => failure = Some(e),
+                }
+            }
+            match failure {
+                None if !*down.borrow() => {
+                    let external_ip = g.external_ip().await.ok();
+                    let permanent = lease.is_zero();
+                    inner.port_mapping.send_replace(PortMapping::Mapped {
+                        external_ip,
+                        ports: added.clone(),
+                        permanent,
+                    });
+                    wait = (cfg.lease / 2).max(Duration::from_millis(50));
+                }
+                Some(e) => {
+                    // a router that stopped answering may have moved: look again next time
+                    if !matches!(e, UpnpError::Refused(..)) && added.is_empty() {
+                        gateway = None;
+                    }
+                    inner.port_mapping.send_replace(PortMapping::Failed(e.to_string()));
+                }
+                None => {}
+            }
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(wait) => {}
+            _ = down.wait_for(|s| *s) => {}
+        }
+    }
+    if let Some(g) = gateway {
+        for (protocol, port) in added {
+            let _ = g.delete(protocol, port).await;
+        }
+    }
+    inner.port_mapping.send_replace(PortMapping::Off);
+}
+
+/// Which files of a torrent to fetch, and in what order. File numbers are 0-based, in the order
+/// [`TorrentHandle::files`] lists them. The default is every file, rarest pieces first.
+#[derive(Debug, Clone, Default)]
+pub struct AddOptions {
+    /// Download only these files; empty means all of them.
+    pub only_files: Vec<usize>,
+    /// Do not download these.
+    pub skip_files: Vec<usize>,
+    /// Fetch these before the other wanted files.
+    pub first_files: Vec<usize>,
+    /// Fetch pieces in index order instead of rarest first.
+    pub sequential: bool,
+}
+
+impl AddOptions {
+    fn priorities(&self, files: usize) -> Result<Vec<Priority>, EngineError> {
+        let all = self.only_files.iter().chain(&self.skip_files).chain(&self.first_files);
+        if let Some(&bad) = all.into_iter().find(|&&i| i >= files) {
+            return Err(EngineError::Selection(format!("file {} does not exist; the torrent has {files}", bad + 1)));
+        }
+        let start = if self.only_files.is_empty() { Priority::Normal } else { Priority::Skip };
+        let mut p = vec![start; files];
+        self.only_files.iter().for_each(|&i| p[i] = Priority::Normal);
+        self.first_files.iter().for_each(|&i| p[i] = Priority::High);
+        self.skip_files.iter().for_each(|&i| p[i] = Priority::Skip);
+        check_selection(&p)?;
+        Ok(p)
+    }
+}
+
+fn check_selection(p: &[Priority]) -> Result<(), EngineError> {
+    if p.iter().all(|&p| p == Priority::Skip) {
+        return Err(EngineError::Selection("that leaves no file to download".to_string()));
+    }
+    Ok(())
+}
+
+/// A piece is wanted as much as the most wanted file it holds any byte of.
+fn piece_priorities(layout: &Layout, files: &[Priority]) -> Vec<Priority> {
+    let mut pieces = vec![Priority::Skip; layout.num_pieces()];
+    for (f, &p) in layout.files.iter().zip(files) {
+        if f.length == 0 {
+            continue;
+        }
+        let first = (f.offset / layout.piece_length) as usize;
+        let last = ((f.offset + f.length - 1) / layout.piece_length) as usize;
+        pieces[first..=last].iter_mut().for_each(|x| *x = (*x).max(p));
+    }
+    pieces
+}
+
+/// One file of a torrent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileInfo {
+    /// Relative to the download directory.
+    pub path: PathBuf,
+    pub size: u64,
+    /// Bytes of this file held in verified pieces.
+    pub done: u64,
+    pub priority: Priority,
+}
+
+struct Entry {
+    t: Arc<Torrent<FileStorage>>,
+    /// One per file.
+    priorities: Mutex<Vec<Priority>>,
+    name: String,
+    root: PathBuf,
+    files: Vec<PathBuf>,
+    bytes_total: u64,
+    ready: watch::Sender<bool>,
+    stop: watch::Sender<bool>,
+    paused: AtomicBool,
+    removed: AtomicBool,
+    /// Seeding rules for this torrent; changed with `set_seed_policy`.
+    policy: watch::Sender<SeedPolicy>,
+    /// Set when the policy stopped the torrent.
+    stopped: Mutex<Option<StopReason>>,
+    /// Running time since completion, and since the last upload.
+    seed_clock: Mutex<(Duration, Duration)>,
+    peers: AtomicUsize,
+    /// Addresses currently connecting or connected (de-duplicates dials).
+    active: Mutex<HashSet<SocketAddr>>,
+    /// Connected peers that are on uTP rather than TCP (for [`PeerInfo::utp`]).
+    utp_peers: Mutex<HashSet<SocketAddr>>,
+    /// Connected peers whose traffic is encrypted (for [`PeerInfo::encrypted`]).
+    encrypted_peers: Mutex<HashSet<SocketAddr>>,
+    /// Every address the caller asked us to use; re-dialed on resume.
+    known: Mutex<HashSet<SocketAddr>>,
+    error: Mutex<Option<String>>,
+    trackers: Mutex<TrackerList>,
+    tracker_status: Mutex<Option<TrackerStatus>>,
+    announces: std::sync::atomic::AtomicU32,
+    /// BEP 27: private torrents never use the DHT.
+    private: bool,
+    dht_peers: AtomicUsize,
+    rate_sample: Mutex<RateSample>,
+}
+
+struct RateSample {
+    at: std::time::Instant,
+    down: u64,
+    up: u64,
+    down_rate: u64,
+    up_rate: u64,
+}
+
+impl Entry {
+    /// Speeds over the last sampling window (at least half a second, so the number is steady).
+    fn rates(&self) -> (u64, u64) {
+        let mut s = self.rate_sample.lock().unwrap();
+        let dt = s.at.elapsed();
+        if dt >= Duration::from_millis(500) {
+            let (d, u) = (self.t.downloaded.load(Ordering::Relaxed), self.t.uploaded.load(Ordering::Relaxed));
+            s.down_rate = ((d - s.down) as f64 / dt.as_secs_f64()) as u64;
+            s.up_rate = ((u - s.up) as f64 / dt.as_secs_f64()) as u64;
+            s.at = std::time::Instant::now();
+            s.down = d;
+            s.up = u;
+        }
+        (s.down_rate, s.up_rate)
+    }
+
+    fn state(&self) -> State {
+        if self.error.lock().unwrap().is_some() {
+            State::Error
+        } else if !*self.ready.borrow() {
+            State::Checking
+        } else if self.stopped.lock().unwrap().is_some() {
+            State::Finished
+        } else if self.paused.load(Ordering::Relaxed) || self.removed.load(Ordering::Relaxed) {
+            State::Paused
+        } else if *self.t.subscribe_done().borrow() {
+            State::Seeding
+        } else {
+            State::Downloading
+        }
+    }
+    fn accepting(&self) -> bool {
+        !self.paused.load(Ordering::Relaxed) && !self.removed.load(Ordering::Relaxed)
+    }
+}
+
+/// Counts a live peer connection and frees its dial slot, however the task ends.
+struct Live {
+    e: Arc<Entry>,
+    addr: Option<SocketAddr>,
+    /// Set when the connection is uTP: where the peer is, for the `utp_peers` list.
+    utp: Option<SocketAddr>,
+    /// The same, for `encrypted_peers`.
+    encrypted: Option<SocketAddr>,
+}
+impl Live {
+    fn new(e: &Arc<Entry>, addr: Option<SocketAddr>) -> Self {
+        e.peers.fetch_add(1, Ordering::Relaxed);
+        Live { e: e.clone(), addr, utp: None, encrypted: None }
+    }
+    /// Note that this connection is uTP (if `remote` is known).
+    fn with_transport(mut self, io: &Secured<PeerIo>, remote: Option<SocketAddr>) -> Self {
+        if let (PeerIo::Utp(_), Some(a)) = (io.get_ref(), remote) {
+            self.e.utp_peers.lock().unwrap().insert(a);
+            self.utp = Some(a);
+        }
+        if let (true, Some(a)) = (io.is_encrypted(), remote) {
+            self.e.encrypted_peers.lock().unwrap().insert(a);
+            self.encrypted = Some(a);
+        }
+        self
+    }
+}
+impl Drop for Live {
+    fn drop(&mut self) {
+        self.e.peers.fetch_sub(1, Ordering::Relaxed);
+        if let Some(a) = self.addr {
+            self.e.active.lock().unwrap().remove(&a);
+        }
+        if let Some(a) = self.utp {
+            self.e.utp_peers.lock().unwrap().remove(&a);
+        }
+        if let Some(a) = self.encrypted {
+            self.e.encrypted_peers.lock().unwrap().remove(&a);
+        }
+    }
+}
+/// Frees a dial slot if we never got as far as a live connection.
+struct DialSlot {
+    /// `None` once a [`Live`] has taken the slot over.
+    e: Option<Arc<Entry>>,
+    addr: SocketAddr,
+}
+impl Drop for DialSlot {
+    fn drop(&mut self) {
+        if let Some(e) = &self.e {
+            e.active.lock().unwrap().remove(&self.addr);
+        }
+    }
+}
+
+struct Inner {
+    cfg: EngineConfig,
+    peer_id: [u8; 20],
+    torrents: Mutex<HashMap<[u8; 20], Arc<Entry>>>,
+    local_addr: Option<SocketAddr>,
+    shutdown: watch::Sender<bool>,
+    slots: Arc<Semaphore>,
+    dht: Option<Dht>,
+    /// Speed limits shared by every torrent.
+    global: Limits,
+    /// The uTP socket, when uTP is on and its UDP socket could be bound.
+    utp: Option<UtpSocket>,
+    /// How many tracker loops are still running (each may owe its tracker a `stopped` announce).
+    tracker_loops: watch::Sender<usize>,
+    port_mapping: watch::Sender<PortMapping>,
+    /// Accepted connections per source address (see [`EngineConfig::max_inbound_per_ip`]).
+    inbound: Mutex<HashMap<IpAddr, usize>>,
+}
+
+impl Inner {
+    /// The uTP socket speaks one address family; peers of the other family are reached over TCP only.
+    fn utp_is_v4(&self) -> bool {
+        self.utp.as_ref().and_then(|u| u.local_addr().ok()).is_some_and(|a| a.is_ipv4())
+    }
+}
+
+/// Counts a tracker loop while it lives, so [`Engine::shutdown_graceful`] can wait for the farewell announces.
+struct TrackerLoopGuard(Arc<Inner>);
+impl Drop for TrackerLoopGuard {
+    fn drop(&mut self) {
+        self.0.tracker_loops.send_modify(|n| *n -= 1);
+    }
+}
+
+#[derive(Clone)]
+pub struct Engine {
+    inner: Arc<Inner>,
+}
+
+#[derive(Clone)]
+pub struct TorrentHandle {
+    entry: Arc<Entry>,
+    inner: Arc<Inner>,
+}
+
+impl fmt::Debug for TorrentHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let h: String = self.entry.t.info_hash.iter().map(|b| format!("{b:02x}")).collect();
+        f.debug_struct("TorrentHandle").field("name", &self.entry.name).field("info_hash", &h).finish()
+    }
+}
+
+impl Engine {
+    /// Create an engine and, if `cfg.listen` is set, start accepting inbound peers.
+    pub async fn start(cfg: EngineConfig) -> Result<Engine, EngineError> {
+        let listener = match cfg.listen.filter(|_| cfg.utp != UtpMode::Only) {
+            Some(addr) => {
+                let sock = if addr.is_ipv4() { TcpSocket::new_v4()? } else { TcpSocket::new_v6()? };
+                sock.set_reuseaddr(true).ok();
+                if cfg.socket_buffer > 0 {
+                    sock.set_send_buffer_size(cfg.socket_buffer).ok();
+                    sock.set_recv_buffer_size(cfg.socket_buffer).ok();
+                }
+                sock.bind(addr)?;
+                Some(sock.listen(1024)?)
+            }
+            None => None,
+        };
+        let local_addr = listener.as_ref().and_then(|l| l.local_addr().ok());
+        // uTP lives on a UDP socket with the TCP listen port's number, which is where peers look for it. The DHT
+        // uses UDP too, and by default the same port: then one socket serves both and the uTP reader hands the
+        // DHT its datagrams (a DHT packet is bencode and starts with `d`, a uTP packet with 0x01..0x41).
+        let mut dht_feed = None;
+        let utp = if cfg.utp == UtpMode::Off {
+            None
+        } else {
+            let want = match (cfg.listen, local_addr) {
+                (Some(l), Some(a)) => SocketAddr::new(l.ip(), a.port()),
+                (Some(l), None) => l, // no TCP socket: the listen address is the UDP address
+                _ => SocketAddr::from(([0, 0, 0, 0], 0)),
+            };
+            // a busy port only costs us uTP
+            crate::utp::bind_udp(want, cfg.socket_buffer as usize).ok().map(|sock| {
+                let sock = Arc::new(sock);
+                let share = cfg.dht.as_ref().is_some_and(|d| d.bind == want);
+                let feed = share.then(|| {
+                    let (tx, rx) = mpsc::channel(1024);
+                    dht_feed = Some((sock.clone(), rx));
+                    tx
+                });
+                UtpSocket::new(sock, cfg.utp_config.clone(), feed)
+            })
+        };
+        // with no TCP socket, the UDP socket is where we listen (announce its port to trackers, and so on)
+        let local_addr =
+            local_addr.or_else(|| utp.as_ref().filter(|_| cfg.listen.is_some()).and_then(|u| u.local_addr().ok()));
+        let dht_err = |e: crate::dht::DhtError| EngineError::Io(io::Error::other(e.to_string()));
+        let dht = match (cfg.dht.clone(), dht_feed) {
+            (Some(d), Some((sock, rx))) => Some(Dht::start_shared(d, sock, rx).map_err(dht_err)?),
+            (Some(d), None) => Some(Dht::start(d).await.map_err(dht_err)?),
+            (None, _) => None,
+        };
+        let global = Limits::new(cfg.download_limit, cfg.upload_limit);
+        let inner = Arc::new(Inner {
+            slots: Arc::new(Semaphore::new(cfg.max_connections.max(1))),
+            cfg,
+            peer_id: generate_peer_id(),
+            torrents: Mutex::new(HashMap::new()),
+            local_addr,
+            shutdown: watch::channel(false).0,
+            dht,
+            global,
+            utp,
+            tracker_loops: watch::channel(0).0,
+            port_mapping: watch::channel(PortMapping::Off).0,
+            inbound: Mutex::new(HashMap::new()),
+        });
+        if let Some(upnp) = inner.cfg.upnp.clone() {
+            let ports = forwarded_ports(&inner);
+            if !ports.is_empty() {
+                inner.port_mapping.send_replace(PortMapping::Searching);
+                // counted with the tracker loops, so a graceful shutdown waits for the removal
+                inner.tracker_loops.send_modify(|n| *n += 1);
+                let guard = TrackerLoopGuard(inner.clone());
+                let inner = inner.clone();
+                tokio::spawn(async move {
+                    let _guard = guard;
+                    map_ports(inner, upnp, ports).await;
+                });
+            }
+        }
+        if let Some(l) = listener {
+            tokio::spawn(accept_loop(inner.clone(), l));
+        }
+        if inner.utp.is_some() && inner.cfg.listen.is_some() {
+            tokio::spawn(utp_accept_loop(inner.clone()));
+        }
+        Ok(Engine { inner })
+    }
+
+    /// Where port forwarding stands (see [`EngineConfig::upnp`]).
+    pub fn port_mapping(&self) -> PortMapping {
+        self.inner.port_mapping.borrow().clone()
+    }
+
+    pub fn listen_addr(&self) -> Option<SocketAddr> {
+        self.inner.local_addr
+    }
+    /// Where uTP is listening (UDP), or `None` when uTP is off or its socket could not be bound.
+    pub fn utp_addr(&self) -> Option<SocketAddr> {
+        self.inner.utp.as_ref().and_then(|u| u.local_addr().ok())
+    }
+    /// uTP connections currently open (including ones lingering after they ended).
+    pub fn utp_connections(&self) -> usize {
+        self.inner.utp.as_ref().map_or(0, UtpSocket::connections)
+    }
+    pub fn peer_id(&self) -> [u8; 20] {
+        self.inner.peer_id
+    }
+    /// Change the total download speed limit (bytes/second, `None` = unlimited) for all torrents.
+    /// Limits below 1 KiB/s are raised to 1 KiB/s.
+    pub fn set_download_limit(&self, bytes_per_sec: Option<u64>) {
+        self.inner.global.down.set_rate(bytes_per_sec);
+    }
+    pub fn set_upload_limit(&self, bytes_per_sec: Option<u64>) {
+        self.inner.global.up.set_rate(bytes_per_sec);
+    }
+    pub fn download_limit(&self) -> Option<u64> {
+        self.inner.global.down.rate()
+    }
+    pub fn upload_limit(&self) -> Option<u64> {
+        self.inner.global.up.rate()
+    }
+    /// The DHT node, if enabled.
+    pub fn dht(&self) -> Option<&Dht> {
+        self.inner.dht.as_ref()
+    }
+
+    /// Load a torrent. Existing files in `dir` are hash-checked in the background (state `Checking`),
+    /// so a half-finished download resumes where it left off.
+    pub async fn add_torrent(&self, bytes: &[u8], dir: impl AsRef<Path>) -> Result<TorrentHandle, EngineError> {
+        self.add_torrent_with(bytes, dir, AddOptions::default()).await
+    }
+
+    /// [`add_torrent`](Self::add_torrent), choosing files and order from the start, so that
+    /// nothing is created or requested for a file that is not wanted.
+    pub async fn add_torrent_with(
+        &self,
+        bytes: &[u8],
+        dir: impl AsRef<Path>,
+        options: AddOptions,
+    ) -> Result<TorrentHandle, EngineError> {
+        let meta = Metainfo::parse(bytes)?;
+        let hash = meta.info_hash;
+        if self.inner.torrents.lock().unwrap().contains_key(&hash) {
+            return Err(EngineError::Duplicate);
+        }
+        let layout = Layout::from_metainfo(&meta);
+        let files: Vec<PathBuf> = layout.files.iter().map(|f| f.path.clone()).collect();
+        let root = dir.as_ref().to_path_buf();
+        let priorities = options.priorities(files.len())?;
+        let pieces = piece_priorities(&layout, &priorities);
+        let side: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+        let storage = FileStorage::with_max_open(&root, layout, 64).with_part_file(root.join(format!(".{side}.parts")));
+        for (i, &p) in priorities.iter().enumerate() {
+            storage.set_skipped(i, p == Priority::Skip);
+        }
+        let t = Torrent::new(&meta, storage, self.inner.peer_id);
+        t.set_global_limits(self.inner.global.clone());
+        t.picker.lock().unwrap().set_sequential(options.sequential);
+        t.set_piece_priorities(&pieces);
+        let entry = Arc::new(Entry {
+            t,
+            priorities: Mutex::new(priorities),
+            name: meta.name.clone(),
+            root,
+            files,
+            bytes_total: meta.total_length,
+            ready: watch::channel(false).0,
+            stop: watch::channel(false).0,
+            paused: AtomicBool::new(false),
+            removed: AtomicBool::new(false),
+            policy: watch::channel(self.inner.cfg.seed_policy).0,
+            stopped: Mutex::new(None),
+            seed_clock: Mutex::new((Duration::ZERO, Duration::ZERO)),
+            peers: AtomicUsize::new(0),
+            active: Mutex::new(HashSet::new()),
+            utp_peers: Mutex::new(HashSet::new()),
+            encrypted_peers: Mutex::new(HashSet::new()),
+            known: Mutex::new(HashSet::new()),
+            error: Mutex::new(None),
+            trackers: Mutex::new(TrackerList::new(
+                meta.announce.as_deref(),
+                &meta.announce_list,
+                u64::from_le_bytes(self.inner.peer_id[8..16].try_into().unwrap()) ^ u64::from(hash[0]),
+            )),
+            tracker_status: Mutex::new(None),
+            announces: std::sync::atomic::AtomicU32::new(0),
+            private: meta.private,
+            dht_peers: AtomicUsize::new(0),
+            rate_sample: Mutex::new(RateSample {
+                at: std::time::Instant::now(),
+                down: 0,
+                up: 0,
+                down_rate: 0,
+                up_rate: 0,
+            }),
+        });
+        {
+            let mut map = self.inner.torrents.lock().unwrap();
+            if map.contains_key(&hash) {
+                return Err(EngineError::Duplicate);
+            }
+            map.insert(hash, entry.clone());
+        }
+        tokio::spawn(initialise(entry.clone(), self.inner.cfg.recheck_threads));
+        self.inner.tracker_loops.send_modify(|n| *n += 1);
+        let guard = TrackerLoopGuard(self.inner.clone());
+        let (inner, e) = (self.inner.clone(), entry.clone());
+        tokio::spawn(async move {
+            let _guard = guard;
+            tracker_loop(inner, e).await;
+        });
+        tokio::spawn(seed_loop(self.inner.clone(), entry.clone()));
+        tokio::spawn(dht_loop(self.inner.clone(), entry.clone()));
+        if !meta.private && self.inner.cfg.peer.pex {
+            tokio::spawn(pex_loop(self.inner.clone(), entry.clone()));
+        }
+        Ok(TorrentHandle { entry, inner: self.inner.clone() })
+    }
+
+    /// Add a torrent from a magnet link. Finds peers (the link's `tr`/`x.pe` entries and the DHT),
+    /// downloads and verifies the torrent metadata from them, then starts the download.
+    /// Resolves once the metadata is in (or fails after `metadata_timeout`).
+    pub async fn add_magnet(&self, uri: &str, dir: impl AsRef<Path>) -> Result<TorrentHandle, EngineError> {
+        self.add_magnet_with(uri, dir, AddOptions::default()).await
+    }
+
+    /// [`add_magnet`](Self::add_magnet) with a choice of files and order. File numbers can only
+    /// be checked once the metadata has arrived.
+    pub async fn add_magnet_with(
+        &self,
+        uri: &str,
+        dir: impl AsRef<Path>,
+        options: AddOptions,
+    ) -> Result<TorrentHandle, EngineError> {
+        let m = magnet::parse(uri).map_err(|e| EngineError::Magnet(e.to_string()))?;
+        if self.inner.torrents.lock().unwrap().contains_key(&m.info_hash) {
+            return Err(EngineError::Duplicate);
+        }
+        let (info, peers) = discover_metadata(&self.inner, &m).await?;
+        let h = self.add_torrent_with(&magnet::to_torrent(&info, &m.trackers), dir, options).await?;
+        for p in peers {
+            h.add_peer(p);
+        }
+        Ok(h)
+    }
+
+    pub async fn add_torrent_file(
+        &self,
+        path: impl AsRef<Path>,
+        dir: impl AsRef<Path>,
+    ) -> Result<TorrentHandle, EngineError> {
+        let p = path.as_ref().to_path_buf();
+        let bytes = tokio::task::spawn_blocking(move || std::fs::read(p))
+            .await
+            .map_err(|_| io::Error::other("read task failed"))??;
+        self.add_torrent(&bytes, dir).await
+    }
+
+    pub fn get(&self, info_hash: &[u8; 20]) -> Option<TorrentHandle> {
+        let e = self.inner.torrents.lock().unwrap().get(info_hash)?.clone();
+        Some(TorrentHandle { entry: e, inner: self.inner.clone() })
+    }
+    pub fn torrents(&self) -> Vec<TorrentHandle> {
+        let v: Vec<_> = self.inner.torrents.lock().unwrap().values().cloned().collect();
+        v.into_iter().map(|entry| TorrentHandle { entry, inner: self.inner.clone() }).collect()
+    }
+
+    /// Stop a torrent and forget it. With `delete_files`, also delete exactly the files that
+    /// belong to it (and any directories that become empty) - nothing else in the folder is touched.
+    pub async fn remove_torrent(&self, info_hash: &[u8; 20], delete_files: bool) -> Result<(), EngineError> {
+        let entry = self.inner.torrents.lock().unwrap().remove(info_hash).ok_or(EngineError::NotFound)?;
+        entry.removed.store(true, Ordering::SeqCst);
+        entry.stop.send_replace(true);
+        if delete_files {
+            tokio::task::spawn_blocking(move || {
+                entry.t.disk.close(); // wait out any write in flight so nothing re-creates a file
+                entry.t.disk.storage().delete_part_file();
+                delete_torrent_files(&entry.root, &entry.files)
+            })
+            .await
+            .map_err(|_| io::Error::other("delete task failed"))??;
+        }
+        Ok(())
+    }
+
+    /// Stop accepting and drop every connection. Torrents stay loaded but idle.
+    pub fn shutdown(&self) {
+        self.inner.shutdown.send_replace(true);
+        if let Some(d) = &self.inner.dht {
+            d.shutdown();
+        }
+        if let Some(u) = &self.inner.utp {
+            u.shutdown();
+        }
+        for e in self.inner.torrents.lock().unwrap().values() {
+            e.stop.send_replace(true);
+        }
+    }
+
+    /// [`shutdown`](Engine::shutdown), then wait (at most `grace`) until every tracker has been told we are
+    /// leaving. `shutdown` alone returns at once, and a process that exits right after it never sends the
+    /// farewell `stopped` announce, so trackers keep listing us until their timeout. Returns `true` if every
+    /// announce finished (or none was owed) within `grace`. Each announce is itself limited to 3 seconds.
+    pub async fn shutdown_graceful(&self, grace: Duration) -> bool {
+        self.shutdown();
+        let mut rx = self.inner.tracker_loops.subscribe();
+        let all_told = tokio::time::timeout(grace, rx.wait_for(|n| *n == 0)).await.is_ok();
+        all_told
+    }
+}
+
+impl TorrentHandle {
+    pub fn info_hash(&self) -> [u8; 20] {
+        self.entry.t.info_hash
+    }
+    pub fn name(&self) -> &str {
+        &self.entry.name
+    }
+
+    pub fn stats(&self) -> TorrentStats {
+        let e = &self.entry;
+        let (have, total) = e.t.progress();
+        let (bytes_done, wanted) = if have == total { (e.bytes_total, e.bytes_total) } else { wanted_bytes(e) };
+        let (download_rate, upload_rate) = e.rates();
+        TorrentStats {
+            name: e.name.clone(),
+            state: e.state(),
+            pieces_have: have,
+            pieces_total: total,
+            bytes_done,
+            bytes_total: wanted,
+            torrent_size: e.bytes_total,
+            downloaded: e.t.downloaded.load(Ordering::Relaxed),
+            uploaded: e.t.uploaded.load(Ordering::Relaxed),
+            peers: e.peers.load(Ordering::Relaxed),
+            error: e.error.lock().unwrap().clone(),
+            tracker: e.tracker_status.lock().unwrap().clone(),
+            dht_peers: e.dht_peers.load(Ordering::Relaxed),
+            peers_unchoked: e.t.choker.unchoked_count(),
+            peers_snubbed: e.t.choker.snubbed_count(),
+            endgame: e.t.picker.lock().unwrap().all_requested(),
+            wasted: e.t.wasted.load(Ordering::Relaxed),
+            peers_from_pex: e.t.pex_found.load(Ordering::Relaxed),
+            stop_reason: *e.stopped.lock().unwrap(),
+            seeding_time: e.seed_clock.lock().unwrap().0,
+            share_ratio: if wanted == 0 { 0.0 } else { e.t.uploaded.load(Ordering::Relaxed) as f64 / wanted as f64 },
+            download_rate,
+            upload_rate,
+        }
+    }
+
+    /// Every file of the torrent, with its priority and how much of it is here.
+    pub fn files(&self) -> Vec<FileInfo> {
+        let e = &self.entry;
+        let layout = e.t.disk.layout();
+        let have = e.t.have_snapshot();
+        let priorities = e.priorities.lock().unwrap().clone();
+        layout
+            .files
+            .iter()
+            .zip(priorities)
+            .map(|(f, priority)| {
+                let mut done = 0;
+                if f.length > 0 {
+                    let end = f.offset + f.length;
+                    let first = (f.offset / layout.piece_length) as usize;
+                    let last = ((end - 1) / layout.piece_length) as usize;
+                    for i in (first..=last).filter(|&i| have.get(i)) {
+                        let start = layout.piece_offset(i);
+                        done += end.min(start + layout.piece_len(i)) - f.offset.max(start);
+                    }
+                }
+                FileInfo { path: f.path.clone(), size: f.length, done, priority }
+            })
+            .collect()
+    }
+
+    /// Change which files are wanted, one priority per file. Takes effect at once: a torrent that
+    /// was complete goes back to downloading if more is now wanted. At least one file must stay wanted.
+    pub fn set_file_priorities(&self, priorities: &[Priority]) -> Result<(), EngineError> {
+        let e = &self.entry;
+        let layout = e.t.disk.layout();
+        if priorities.len() != layout.files.len() {
+            return Err(EngineError::Selection(format!(
+                "{} priorities given for {} files",
+                priorities.len(),
+                layout.files.len()
+            )));
+        }
+        check_selection(priorities)?;
+        let mut current = e.priorities.lock().unwrap();
+        let storage = e.t.disk.storage();
+        for (i, (&new, &old)) in priorities.iter().zip(current.iter()).enumerate() {
+            storage.set_skipped(i, new == Priority::Skip);
+            // a file wanted only now was not preallocated (nor, if empty, created)
+            if old == Priority::Skip && new != Priority::Skip {
+                if *e.ready.borrow() {
+                    storage.preallocate(i)?;
+                }
+                storage.restore(i)?;
+            }
+        }
+        current.copy_from_slice(priorities);
+        e.t.set_piece_priorities(&piece_priorities(layout, priorities));
+        Ok(())
+    }
+
+    /// Fetch pieces in index order (`true`) or rarest first (`false`).
+    pub fn set_sequential(&self, on: bool) {
+        self.entry.t.picker.lock().unwrap().set_sequential(on);
+    }
+    pub fn sequential(&self) -> bool {
+        self.entry.t.picker.lock().unwrap().sequential()
+    }
+
+    /// Each piece as ours, being fetched, or missing (for a piece map).
+    pub fn piece_states(&self) -> Vec<crate::picker::PieceState> {
+        self.entry.t.picker.lock().unwrap().states()
+    }
+    /// How well the connected peers cover the torrent, including "distributed copies".
+    pub fn availability(&self) -> crate::picker::Availability {
+        self.entry.t.picker.lock().unwrap().swarm_availability()
+    }
+
+    /// Resolves once every wanted piece is verified (immediately if already complete).
+    /// It never resolves if the torrent is in the `Error` state: check `stats()` and use a timeout.
+    pub async fn wait_complete(&self) {
+        // wait for initialisation first, so `stats()` is consistent (not `Checking`) when we return
+        let _ = self.entry.ready.subscribe().wait_for(|r| *r).await;
+        let mut rx = self.entry.t.subscribe_done();
+        let _ = rx.wait_for(|d| *d).await;
+    }
+
+    /// Dial a peer (no-op if paused, already connected/dialing, or at the peer limit).
+    pub fn add_peer(&self, addr: SocketAddr) {
+        self.entry.known.lock().unwrap().insert(addr);
+        dial(&self.inner, &self.entry, addr);
+    }
+
+    /// Cap on every single peer of this torrent, now and for peers that connect later (on top of the
+    /// torrent's and the engine's limits; it replaces `PeerConfig::peer_download_limit` here).
+    /// `None` = no per-peer cap. Limits set on one peer with [`TorrentHandle::set_peer_limits`] are overwritten.
+    pub fn set_peer_download_limit(&self, bytes_per_sec: Option<u64>) {
+        self.entry.t.set_all_peer_limits(Some(bytes_per_sec), None);
+    }
+    pub fn set_peer_upload_limit(&self, bytes_per_sec: Option<u64>) {
+        self.entry.t.set_all_peer_limits(None, Some(bytes_per_sec));
+    }
+    /// The connected peers and the speed limit each one is under (its own, not the torrent's or the engine's).
+    pub fn peer_limits(&self) -> Vec<PeerLimit> {
+        let mut v: Vec<PeerLimit> = self
+            .entry
+            .t
+            .peer_slots
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(id, s)| PeerLimit {
+                id: *id,
+                addr: s.addr,
+                download_limit: s.limits.down.rate(),
+                upload_limit: s.limits.up.rate(),
+            })
+            .collect();
+        v.sort_by_key(|p| p.id);
+        v
+    }
+    /// Everything known about each connected peer, oldest connection first.
+    ///
+    /// Rates are measured over the time since the previous call (at least a second apart; closer calls
+    /// repeat the last figure), so poll it about once a second. The first call averages over the connection.
+    pub fn peers(&self) -> Vec<PeerInfo> {
+        let total = self.entry.t.disk.num_pieces();
+        let mut v: Vec<PeerInfo> = self
+            .entry
+            .t
+            .peer_slots
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(id, s)| {
+                let l = &s.live;
+                let f = l.flags.load(Ordering::Relaxed);
+                let (down_rate, up_rate) = l.rates();
+                let pieces = l.pieces.load(Ordering::Relaxed).min(total);
+                PeerInfo {
+                    id: *id,
+                    addr: s.addr,
+                    peer_id: l.peer_id,
+                    client: client_name(&l.peer_id),
+                    incoming: l.incoming,
+                    utp: s.addr.is_some_and(|a| self.entry.utp_peers.lock().unwrap().contains(&a)),
+                    encrypted: s.addr.is_some_and(|a| self.entry.encrypted_peers.lock().unwrap().contains(&a)),
+                    connected_for: l.since.elapsed(),
+                    downloaded: l.stats.down.load(Ordering::Relaxed),
+                    uploaded: l.stats.up.load(Ordering::Relaxed),
+                    download_rate: down_rate,
+                    upload_rate: up_rate,
+                    we_choke: f & flag::WE_CHOKE != 0,
+                    they_choke: f & flag::THEY_CHOKE != 0,
+                    we_interested: f & flag::WE_INTERESTED != 0,
+                    they_interested: f & flag::THEY_INTERESTED != 0,
+                    snubbed: f & flag::SNUBBED != 0,
+                    pieces,
+                    progress: if total == 0 { 0.0 } else { pieces as f64 / total as f64 },
+                    requests_in_flight: l.inflight.load(Ordering::Relaxed),
+                    requests_queued: l.queued.load(Ordering::Relaxed),
+                    download_limit: s.limits.down.rate(),
+                    upload_limit: s.limits.up.rate(),
+                }
+            })
+            .collect();
+        v.sort_by_key(|p| p.id);
+        v
+    }
+
+    /// Limit a single connected peer (by the `id` from [`TorrentHandle::peer_limits`]); `None` = no cap.
+    /// Returns `false` when that peer has disconnected.
+    pub fn set_peer_limits(&self, id: u64, download: Option<u64>, upload: Option<u64>) -> bool {
+        self.entry.t.set_peer_limits(id, download, upload)
+    }
+
+    /// Speed limit for this torrent alone (on top of the engine-wide limit). `None` = unlimited.
+    pub fn set_download_limit(&self, bytes_per_sec: Option<u64>) {
+        self.entry.t.limits.down.set_rate(bytes_per_sec);
+    }
+    pub fn set_upload_limit(&self, bytes_per_sec: Option<u64>) {
+        self.entry.t.limits.up.set_rate(bytes_per_sec);
+    }
+    pub fn download_limit(&self) -> Option<u64> {
+        self.entry.t.limits.down.rate()
+    }
+    pub fn upload_limit(&self) -> Option<u64> {
+        self.entry.t.limits.up.rate()
+    }
+
+    /// Drop all connections and stop accepting peers until `resume`.
+    /// When this torrent stops seeding by itself once complete (see [`SeedPolicy`]). Takes effect at the next check.
+    pub fn set_seed_policy(&self, policy: SeedPolicy) {
+        self.entry.policy.send_replace(policy);
+    }
+    pub fn seed_policy(&self) -> SeedPolicy {
+        *self.entry.policy.borrow()
+    }
+
+    pub fn pause(&self) {
+        self.entry.paused.store(true, Ordering::SeqCst);
+        self.entry.stop.send_replace(true);
+    }
+    /// Resume and re-dial every address previously given to `add_peer`.
+    ///
+    /// A torrent the seeding policy stopped starts a fresh seeding period; if the policy still holds (the
+    /// ratio is already reached, say) it stops again at the next check, so change the policy first.
+    pub fn resume(&self) {
+        *self.entry.stopped.lock().unwrap() = None;
+        *self.entry.seed_clock.lock().unwrap() = (Duration::ZERO, Duration::ZERO);
+        self.entry.paused.store(false, Ordering::SeqCst);
+        self.entry.stop.send_replace(false);
+        let addrs: Vec<_> = self.entry.known.lock().unwrap().iter().copied().collect();
+        for a in addrs {
+            dial(&self.inner, &self.entry, a);
+        }
+    }
+}
+
+// ------------------------------------------------------------------ internals
+
+/// (held, total) bytes of the pieces that are wanted.
+fn wanted_bytes(e: &Entry) -> (u64, u64) {
+    let layout = e.t.disk.layout();
+    let picker = e.t.picker.lock().unwrap();
+    let states = picker.states();
+    let (mut done, mut total) = (0, 0);
+    for (i, state) in states.iter().enumerate().filter(|(i, _)| picker.priority(*i) != Priority::Skip) {
+        total += layout.piece_len(i);
+        if *state == PieceState::Have {
+            done += layout.piece_len(i);
+        }
+    }
+    (done, total)
+}
+
+/// Bytes of the whole torrent we do not have (what a tracker is told).
+fn bytes_left(e: &Entry) -> u64 {
+    let (have, total) = e.t.progress();
+    if have == total {
+        return 0;
+    }
+    let layout = e.t.disk.layout();
+    let done: u64 = e.t.have_snapshot().iter_ones().map(|i| layout.piece_len(i)).sum();
+    e.bytes_total.saturating_sub(done)
+}
+
+/// Measures seeding and idle time of a complete torrent and applies its [`SeedPolicy`]: stopping is a
+/// pause (sessions end, the tracker is told `stopped`) that also records why.
+async fn seed_loop(inner: Arc<Inner>, e: Arc<Entry>) {
+    let mut down = inner.shutdown.subscribe();
+    let mut done = e.t.subscribe_done();
+    let mut stop = e.stop.subscribe();
+    let mut policy = e.policy.subscribe();
+    // nothing to measure until the torrent is complete
+    loop {
+        if e.removed.load(Ordering::SeqCst) || *down.borrow() {
+            return;
+        }
+        if *done.borrow() {
+            break;
+        }
+        tokio::select! {
+            _ = done.changed() => {}
+            _ = stop.changed() => {}
+            _ = down.changed() => {}
+        }
+    }
+    let interval = inner.cfg.seed_check_interval.max(Duration::from_millis(10));
+    let mut last = std::time::Instant::now();
+    let mut last_up = e.t.uploaded.load(Ordering::Relaxed);
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep(interval) => {}
+            _ = policy.changed() => {}
+            _ = down.changed() => {}
+        }
+        if e.removed.load(Ordering::SeqCst) || *down.borrow() {
+            return;
+        }
+        let now = std::time::Instant::now();
+        // a long gap (the machine slept) must not count as seeding time
+        let dt = now.duration_since(last).min(interval * 10);
+        last = now;
+        let up = e.t.uploaded.load(Ordering::Relaxed);
+        let moved = up != last_up;
+        last_up = up;
+        if !e.accepting() || e.error.lock().unwrap().is_some() || !*done.borrow() {
+            continue; // paused, stopped, failed or downloading again: the clocks stand still
+        }
+        let (seeded, idle) = {
+            let mut c = e.seed_clock.lock().unwrap();
+            c.0 += dt;
+            c.1 = if moved { Duration::ZERO } else { c.1 + dt };
+            *c
+        };
+        let rules = *policy.borrow();
+        let progress = SeedProgress { uploaded: up, size: wanted_bytes(&e).1, seeded, idle };
+        if let Some(why) = rules.check(&progress) {
+            *e.stopped.lock().unwrap() = Some(why);
+            e.paused.store(true, Ordering::SeqCst);
+            e.stop.send_replace(true);
+        }
+    }
+}
+
+/// Announces for one torrent for as long as it is active: `started`, then on the tracker's
+/// interval, `completed` once the download finishes, and `stopped` when paused/removed/shut down.
+async fn tracker_loop(inner: Arc<Inner>, e: Arc<Entry>) {
+    if e.trackers.lock().unwrap().is_empty() {
+        return;
+    }
+    let cfg = inner.cfg.clone();
+    let port = cfg.announce_port.unwrap_or_else(|| inner.local_addr.map_or(0, |a| a.port()));
+    let key = u32::from_le_bytes(inner.peer_id[16..20].try_into().unwrap()) ^ u32::from(e.t.info_hash[1]);
+    let mut stop = e.stop.subscribe();
+    let mut down = inner.shutdown.subscribe();
+    let mut done = e.t.subscribe_done();
+
+    let params = |event: Event| AnnounceParams {
+        info_hash: e.t.info_hash,
+        peer_id: inner.peer_id,
+        port,
+        uploaded: e.t.uploaded.load(Ordering::Relaxed),
+        downloaded: e.t.downloaded.load(Ordering::Relaxed),
+        left: bytes_left(&e),
+        event,
+        num_want: cfg.tracker_num_want,
+        key,
+    };
+    // One announce; records status, feeds peers to the dialer. Returns the delay before the next one.
+    let run = |event: Event| {
+        let (e, inner) = (e.clone(), inner.clone());
+        let p = params(event);
+        async move {
+            let mut list = e.trackers.lock().unwrap().clone();
+            let res = list.announce_with(&p, inner.cfg.tracker_timeout, &inner.cfg.tracker_tls).await;
+            *e.trackers.lock().unwrap() = list; // keep the promotion of whichever tracker worked
+            let n = e.announces.fetch_add(1, Ordering::Relaxed) + 1;
+            match res {
+                Ok((url, r)) => {
+                    *e.tracker_status.lock().unwrap() = Some(TrackerStatus {
+                        url: Some(url),
+                        error: r.warning.clone(),
+                        seeders: r.seeders,
+                        leechers: r.leechers,
+                        peers_returned: r.peers.len(),
+                        announces: n,
+                    });
+                    if event != Event::Stopped {
+                        for a in r.peers.into_iter().take(200) {
+                            if e.known.lock().unwrap().len() < 2000 {
+                                e.known.lock().unwrap().insert(a);
+                            }
+                            dial(&inner, &e, a);
+                        }
+                    }
+                    let floor = inner.cfg.tracker_min_interval;
+                    Some(Duration::from_secs(u64::from(r.min_interval.unwrap_or(0).max(r.interval))).max(floor))
+                }
+                Err(err) => {
+                    *e.tracker_status.lock().unwrap() = Some(TrackerStatus {
+                        url: None,
+                        error: Some(err.to_string()),
+                        seeders: None,
+                        leechers: None,
+                        peers_returned: 0,
+                        announces: n,
+                    });
+                    None
+                }
+            }
+        }
+    };
+
+    loop {
+        // idle while paused; leave for good once removed or shut down
+        loop {
+            if e.removed.load(Ordering::SeqCst) || *down.borrow() {
+                return;
+            }
+            if !*stop.borrow() {
+                break;
+            }
+            tokio::select! {
+                _ = stop.changed() => {}
+                _ = down.changed() => {}
+            }
+        }
+        if !wait_ready(&e).await {
+            if e.error.lock().unwrap().is_some() {
+                return;
+            }
+            continue; // stopped while waiting: go back to idling
+        }
+        let mut was_complete = bytes_left(&e) == 0;
+        let mut event = Event::Started;
+        let mut failures = 0u32;
+        let mut announced_ok = false;
+        loop {
+            let wait = match run(event).await {
+                Some(next) => {
+                    failures = 0;
+                    announced_ok = true;
+                    event = Event::None;
+                    next
+                }
+                None => {
+                    // a failed `started`/`completed` must be retried as such
+                    failures += 1;
+                    (cfg.tracker_retry * 2u32.pow((failures - 1).min(6))).min(cfg.tracker_max_retry)
+                }
+            };
+            let sleep = tokio::time::sleep(wait);
+            tokio::pin!(sleep);
+            let mut sent_completed = false;
+            loop {
+                tokio::select! {
+                    _ = &mut sleep => break,
+                    _ = done.changed() => {
+                        if *done.borrow() && !was_complete && bytes_left(&e) == 0 {
+                            was_complete = true;
+                            sent_completed = true;
+                            break;
+                        }
+                    }
+                    _ = stop.changed() => {
+                        if *stop.borrow() { break; }
+                    }
+                    _ = down.changed() => { break; }
+                }
+            }
+            if e.removed.load(Ordering::SeqCst) || *down.borrow() || *stop.borrow() {
+                if announced_ok {
+                    // best effort, short: tell the tracker we are leaving
+                    let _ = tokio::time::timeout(Duration::from_secs(3), run(Event::Stopped)).await;
+                }
+                break;
+            }
+            if sent_completed {
+                event = Event::Completed;
+            }
+        }
+    }
+}
+
+/// A connected peer, as seen from our side.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PeerInfo {
+    /// Identifies the connection (the same id [`PeerLimit`] and [`TorrentHandle::set_peer_limits`] use); never reused.
+    pub id: u64,
+    /// Where the peer is, when known.
+    pub addr: Option<SocketAddr>,
+    /// The id the peer gave in its handshake.
+    pub peer_id: [u8; 20],
+    /// The client it names itself with, e.g. `qBittorrent 4.6.2`, when its id follows a known convention.
+    pub client: Option<String>,
+    /// The peer connected to us (otherwise we dialed it).
+    pub incoming: bool,
+    /// The connection is uTP (UDP) rather than TCP.
+    pub utp: bool,
+    /// The traffic is encrypted (RC4).
+    pub encrypted: bool,
+    pub connected_for: Duration,
+    /// Payload bytes received from / sent to this peer.
+    pub downloaded: u64,
+    pub uploaded: u64,
+    /// Bytes per second; see [`TorrentHandle::peers`] for how they are measured.
+    pub download_rate: u64,
+    pub upload_rate: u64,
+    /// We are not sending it data (we choke it).
+    pub we_choke: bool,
+    /// It is not sending us data (it chokes us).
+    pub they_choke: bool,
+    pub we_interested: bool,
+    pub they_interested: bool,
+    /// It unchoked us but stopped delivering (see `PeerConfig::snub_timeout`).
+    pub snubbed: bool,
+    /// How many pieces it has, and that as a fraction of the torrent.
+    pub pieces: usize,
+    pub progress: f64,
+    /// Block requests we sent it that are unanswered, and requests of its waiting to be served.
+    pub requests_in_flight: usize,
+    pub requests_queued: usize,
+    /// Its own speed caps (not the torrent's or the engine's).
+    pub download_limit: Option<u64>,
+    pub upload_limit: Option<u64>,
+}
+
+/// Name and version from a peer id in the common `-XXvvvv-` convention (Azureus style).
+pub fn client_name(peer_id: &[u8; 20]) -> Option<String> {
+    if peer_id[0] != b'-'
+        || peer_id[7] != b'-'
+        || !peer_id[1].is_ascii_alphanumeric()
+        || !peer_id[2].is_ascii_alphanumeric()
+    {
+        return None;
+    }
+    let digits = &peer_id[3..7];
+    if !digits.iter().all(|b| b.is_ascii_alphanumeric()) {
+        return None;
+    }
+    let code = std::str::from_utf8(&peer_id[1..3]).ok()?;
+    let name = match code {
+        "qB" => "qBittorrent",
+        "TR" => "Transmission",
+        "UT" => "uTorrent",
+        "UM" => "uTorrent Mac",
+        "BT" => "BitTorrent",
+        "lt" | "LT" => "libtorrent",
+        "DE" => "Deluge",
+        "AZ" => "Azureus",
+        "KT" => "KTorrent",
+        "FD" => "Free Download Manager",
+        "WW" => "WebTorrent",
+        "RO" => "rustorrent",
+        "BI" => "BiglyBT",
+        _ => return None,
+    };
+    // four characters: major, minor, patch, build (digits; a letter stands for 10 and up)
+    let v: Vec<String> = digits
+        .iter()
+        .map(|&b| match b {
+            b'0'..=b'9' => (b - b'0').to_string(),
+            b'A'..=b'Z' => (b - b'A' + 10).to_string(),
+            _ => (b - b'a' + 10).to_string(),
+        })
+        .collect();
+    let mut parts = v.clone();
+    if parts.len() == 4 && parts[3] == "0" {
+        parts.pop(); // "4.6.2.0" reads better as "4.6.2"
+    }
+    Some(format!("{name} {}", parts.join(".")))
+}
+
+/// One connected peer and its own speed limit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerLimit {
+    /// Identifies the connection for [`TorrentHandle::set_peer_limits`]; not reused.
+    pub id: u64,
+    pub addr: Option<SocketAddr>,
+    pub download_limit: Option<u64>,
+    pub upload_limit: Option<u64>,
+}
+
+/// Peer settings plus the port we tell peers they can reach us on.
+fn peer_cfg(inner: &Inner) -> PeerConfig {
+    let mut c = inner.cfg.peer.clone();
+    c.listen_port = inner.cfg.announce_port.unwrap_or_else(|| inner.local_addr.map_or(0, |a| a.port()));
+    c
+}
+
+/// Dials the peers that connected peers told us about (PEX).
+async fn pex_loop(inner: Arc<Inner>, e: Arc<Entry>) {
+    let Some(mut rx) = e.t.take_pex_receiver() else { return };
+    let mut stop = e.stop.subscribe();
+    let mut down = inner.shutdown.subscribe();
+    loop {
+        tokio::select! {
+            a = rx.recv() => {
+                let Some(a) = a else { return };
+                if !e.accepting() || e.t.pex.contains_addr(&a) {
+                    continue;
+                }
+                if e.known.lock().unwrap().len() < 2000 {
+                    e.known.lock().unwrap().insert(a);
+                }
+                dial(&inner, &e, a);
+            }
+            _ = stop.changed() => {
+                if e.removed.load(Ordering::SeqCst) { return; }
+            }
+            _ = down.changed() => return,
+        }
+    }
+}
+
+/// Looks the torrent up on the DHT and announces to it, for as long as the torrent is active.
+async fn dht_loop(inner: Arc<Inner>, e: Arc<Entry>) {
+    let Some(dht) = inner.dht.clone() else { return };
+    if e.private {
+        return;
+    }
+    let port = inner.cfg.announce_port.unwrap_or_else(|| inner.local_addr.map_or(0, |a| a.port()));
+    let mut stop = e.stop.subscribe();
+    let mut down = inner.shutdown.subscribe();
+    loop {
+        loop {
+            if e.removed.load(Ordering::SeqCst) || *down.borrow() {
+                return;
+            }
+            if !*stop.borrow() {
+                break;
+            }
+            tokio::select! {
+                _ = stop.changed() => {}
+                _ = down.changed() => {}
+            }
+        }
+        if !wait_ready(&e).await {
+            if e.error.lock().unwrap().is_some() {
+                return;
+            }
+            continue;
+        }
+        loop {
+            // peers are dialed as the nodes report them, not when the whole lookup is over
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let lookup = async {
+                let run = async {
+                    if port != 0 {
+                        dht.announce_streaming(e.t.info_hash, port, &tx).await
+                    } else {
+                        Announced { peers: dht.get_peers_streaming(e.t.info_hash, &tx).await, announced_to: 0 }
+                    }
+                };
+                tokio::pin!(run);
+                let mut dialed = 0;
+                loop {
+                    tokio::select! {
+                        biased;
+                        Some(a) = rx.recv() => {
+                            if dialed < 200 {
+                                dialed += 1;
+                                if e.known.lock().unwrap().len() < 2000 {
+                                    e.known.lock().unwrap().insert(a);
+                                }
+                                dial(&inner, &e, a);
+                            }
+                        }
+                        r = &mut run => break r,
+                    }
+                }
+            };
+            let found = tokio::select! {
+                r = lookup => Some(r),
+                _ = stop.wait_for(|s| *s) => None,
+                _ = down.wait_for(|s| *s) => None,
+            };
+            let Some(found) = found else { break };
+            e.dht_peers.store(found.peers.len(), Ordering::Relaxed);
+            let wait = if found.peers.is_empty() && found.announced_to == 0 {
+                inner.cfg.dht_retry
+            } else {
+                inner.cfg.dht_interval
+            };
+            tokio::select! {
+                _ = tokio::time::sleep(wait) => {}
+                _ = stop.wait_for(|s| *s) => break,
+                _ = down.wait_for(|s| *s) => return,
+            }
+        }
+    }
+}
+
+/// Gather candidate peers from every source and ask them for the metadata until one delivers.
+/// Returns the verified info dictionary and every peer address seen.
+async fn discover_metadata(inner: &Arc<Inner>, m: &Magnet) -> Result<(Vec<u8>, Vec<SocketAddr>), EngineError> {
+    let cfg = &inner.cfg;
+    let (tx, mut rx) = mpsc::unbounded_channel::<SocketAddr>();
+    for p in &m.peers {
+        let _ = tx.send(*p);
+    }
+    // dropping the set (on any return path) aborts the discovery tasks
+    let mut sources: JoinSet<()> = JoinSet::new();
+    if !m.trackers.is_empty() {
+        let (tx, hash, peer_id) = (tx.clone(), m.info_hash, inner.peer_id);
+        let list = crate::tracker::TrackerList::new(
+            None,
+            &m.trackers.iter().map(|t| vec![t.clone()]).collect::<Vec<_>>(),
+            u64::from(hash[0]),
+        );
+        let tls = cfg.tracker_tls.clone();
+        let (port, timeout, every, want) = (
+            cfg.announce_port.unwrap_or_else(|| inner.local_addr.map_or(0, |a| a.port())),
+            cfg.tracker_timeout,
+            cfg.tracker_min_interval.max(Duration::from_millis(50)),
+            cfg.tracker_num_want,
+        );
+        sources.spawn(async move {
+            let mut list = list;
+            loop {
+                let p = AnnounceParams {
+                    info_hash: hash,
+                    peer_id,
+                    port,
+                    uploaded: 0,
+                    downloaded: 0,
+                    left: 1,
+                    event: Event::Started,
+                    num_want: want,
+                    key: u32::from(hash[1]),
+                };
+                if let Ok((_, r)) = list.announce_with(&p, timeout, &tls).await {
+                    for a in r.peers {
+                        let _ = tx.send(a);
+                    }
+                }
+                tokio::time::sleep(every).await;
+            }
+        });
+    }
+    if let Some(dht) = inner.dht.clone() {
+        let (tx, hash, every) = (tx.clone(), m.info_hash, cfg.dht_retry);
+        sources.spawn(async move {
+            loop {
+                dht.get_peers_streaming(hash, &tx).await;
+                tokio::time::sleep(every).await;
+            }
+        });
+    }
+
+    let mut seen: HashSet<SocketAddr> = HashSet::new();
+    let mut queue: VecDeque<SocketAddr> = VecDeque::new();
+    let mut fetches: JoinSet<Result<Vec<u8>, crate::ext::MetadataError>> = JoinSet::new();
+    let deadline = tokio::time::sleep(cfg.metadata_timeout);
+    tokio::pin!(deadline);
+    let mut last_error = String::from("no peers found");
+    loop {
+        while fetches.len() < cfg.metadata_fetchers.max(1) {
+            let Some(addr) = queue.pop_front() else { break };
+            let (hash, id, inner2) = (m.info_hash, inner.peer_id, inner.clone());
+            fetches.spawn(async move {
+                use crate::ext::MetadataError;
+                let policy = inner2.cfg.encryption;
+                let mut last = MetadataError::Io(io::ErrorKind::ConnectionRefused.into());
+                for &encrypt in policy.attempts() {
+                    let Some(io) = connect_peer(&inner2, addr).await else { break };
+                    let fetch = async {
+                        let io = if encrypt {
+                            mse::initiate(io, &hash, policy == Encryption::Require).await?
+                        } else {
+                            Secured::plain(io, Vec::new())
+                        };
+                        fetch_metadata_from(io, hash, id).await
+                    };
+                    match timeout(Duration::from_secs(60), fetch).await {
+                        Ok(Ok(info)) => return Ok(info),
+                        Ok(Err(err)) => last = err,
+                        Err(_) => last = MetadataError::Timeout,
+                    }
+                }
+                Err(last)
+            });
+        }
+        tokio::select! {
+            Some(a) = rx.recv() => {
+                if seen.len() < 1000 && seen.insert(a) {
+                    queue.push_back(a);
+                }
+            }
+            Some(r) = fetches.join_next(), if !fetches.is_empty() => {
+                match r {
+                    Ok(Ok(info)) => return Ok((info, seen.into_iter().collect())),
+                    Ok(Err(e)) => last_error = e.to_string(),
+                    Err(_) => {}
+                }
+            }
+            _ = &mut deadline => return Err(EngineError::Metadata(format!("timed out; last problem: {last_error}"))),
+        }
+    }
+}
+
+async fn initialise(e: Arc<Entry>, threads: usize) {
+    let e2 = e.clone();
+    let r = tokio::task::spawn_blocking(move || -> io::Result<()> {
+        // a file wanted now may have been skipped last time
+        let priorities = e2.priorities.lock().unwrap().clone();
+        for (i, p) in priorities.into_iter().enumerate() {
+            if p != Priority::Skip {
+                e2.t.disk.storage().restore(i)?;
+            }
+        }
+        // Nothing on disk yet? Skip the (otherwise pointless) check.
+        if e2.t.disk.storage().has_part_data() || e2.files.iter().any(|f| e2.root.join(f).exists()) {
+            let have = e2.t.disk.recheck(threads);
+            e2.t.mark_have(&have);
+        }
+        e2.t.disk.storage().prepare()
+    })
+    .await;
+    let failure = match r {
+        Ok(Ok(())) => None,
+        Ok(Err(err)) => Some(format!("preparing files failed: {err}")),
+        Err(_) => Some("initialisation task failed".to_string()),
+    };
+    if let Some(msg) = failure {
+        *e.error.lock().unwrap() = Some(msg);
+    }
+    e.ready.send_replace(true);
+}
+
+/// Wait until the torrent is initialised. `false` = it failed, or we were told to stop first.
+async fn wait_ready(e: &Entry) -> bool {
+    let mut ready = e.ready.subscribe();
+    let mut stop = e.stop.subscribe();
+    tokio::select! {
+        r = ready.wait_for(|r| *r) => r.is_ok() && e.error.lock().unwrap().is_none(),
+        _ = stop.wait_for(|s| *s) => false,
+    }
+}
+
+fn configure(sock: &TcpSocket, cfg: &EngineConfig) {
+    if cfg.socket_buffer > 0 {
+        sock.set_send_buffer_size(cfg.socket_buffer).ok();
+        sock.set_recv_buffer_size(cfg.socket_buffer).ok();
+    }
+}
+
+fn dial(inner: &Arc<Inner>, e: &Arc<Entry>, addr: SocketAddr) {
+    if !e.accepting() || *inner.shutdown.borrow() {
+        return;
+    }
+    {
+        let mut active = e.active.lock().unwrap();
+        if active.len() >= inner.cfg.max_peers_per_torrent || !active.insert(addr) {
+            return;
+        }
+    }
+    let (inner, e) = (inner.clone(), e.clone());
+    tokio::spawn(async move {
+        let mut slot = DialSlot { e: Some(e.clone()), addr };
+        if !wait_ready(&e).await {
+            return;
+        }
+        let Ok(permit) = inner.slots.clone().try_acquire_owned() else { return };
+        let mut stop = e.stop.subscribe();
+        let mut down = inner.shutdown.subscribe();
+        let opened = tokio::select! {
+            r = open_peer(&inner, &e, addr) => r,
+            _ = stop.wait_for(|s| *s) => None,
+            _ = down.wait_for(|s| *s) => None,
+        };
+        let Some((stream, theirs)) = opened else { return };
+        slot.e = None; // ownership of the slot moves into `Live`; forgetting the guard would leak the torrent
+        let live = Live::new(&e, Some(addr)).with_transport(&stream, Some(addr));
+        drive(inner.clone(), e.clone(), permit, live, async {
+            let cfg = peer_cfg(&inner);
+            let _ = run_greeted(e.t.clone(), stream, theirs, cfg, Some(addr)).await;
+        })
+        .await;
+    });
+}
+
+/// Run a peer session until it ends, or the torrent is paused/removed, or the engine shuts down.
+async fn drive<F: std::future::Future<Output = ()>>(
+    inner: Arc<Inner>,
+    e: Arc<Entry>,
+    permit: OwnedSemaphorePermit,
+    live: Live,
+    session: F,
+) {
+    let mut stop = e.stop.subscribe();
+    let mut down = inner.shutdown.subscribe();
+    tokio::select! {
+        _ = session => {}
+        _ = stop.wait_for(|s| *s) => {}
+        _ = down.wait_for(|s| *s) => {}
+    }
+    drop(live);
+    drop(permit);
+}
+
+async fn accept_loop(inner: Arc<Inner>, listener: TcpListener) {
+    let mut down = inner.shutdown.subscribe();
+    loop {
+        let (sock, _remote) = tokio::select! {
+            r = listener.accept() => match r { Ok(x) => x, Err(_) => continue },
+            _ = down.wait_for(|s| *s) => return,
+        };
+        let inner = inner.clone();
+        tokio::spawn(async move {
+            sock.set_nodelay(true).ok();
+            let remote = sock.peer_addr().ok();
+            let _ = inbound(inner, PeerIo::Tcp(sock), remote).await;
+        });
+    }
+}
+
+async fn utp_accept_loop(inner: Arc<Inner>) {
+    let Some(utp) = inner.utp.as_ref() else { return };
+    while let Ok((stream, from)) = utp.accept().await {
+        let inner = inner.clone();
+        tokio::spawn(async move {
+            let _ = inbound(inner, PeerIo::Utp(stream), Some(from)).await;
+        });
+    }
+}
+
+/// A connection to a peer over either transport.
+enum PeerIo {
+    Tcp(TcpStream),
+    Utp(UtpStream),
+}
+
+impl AsyncRead for PeerIo {
+    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            PeerIo::Tcp(s) => Pin::new(s).poll_read(cx, buf),
+            PeerIo::Utp(s) => Pin::new(s).poll_read(cx, buf),
+        }
+    }
+}
+impl AsyncWrite for PeerIo {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, data: &[u8]) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            PeerIo::Tcp(s) => Pin::new(s).poll_write(cx, data),
+            PeerIo::Utp(s) => Pin::new(s).poll_write(cx, data),
+        }
+    }
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            PeerIo::Tcp(s) => Pin::new(s).poll_flush(cx),
+            PeerIo::Utp(s) => Pin::new(s).poll_flush(cx),
+        }
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            PeerIo::Tcp(s) => Pin::new(s).poll_shutdown(cx),
+            PeerIo::Utp(s) => Pin::new(s).poll_shutdown(cx),
+        }
+    }
+}
+
+/// Open a connection to a peer: TCP and uTP side by side (see [`UtpMode`]); the first to connect wins and the
+/// other attempt is dropped.
+async fn connect_peer(inner: &Arc<Inner>, addr: SocketAddr) -> Option<PeerIo> {
+    let ct = inner.cfg.connect_timeout;
+    let tcp = async {
+        let sock = if addr.is_ipv4() { TcpSocket::new_v4() } else { TcpSocket::new_v6() }.ok()?;
+        configure(&sock, &inner.cfg);
+        let s = timeout(ct, sock.connect(addr)).await.ok()?.ok()?;
+        s.set_nodelay(true).ok();
+        Some(PeerIo::Tcp(s))
+    };
+    let Some(utp) = inner.utp.as_ref().filter(|_| addr.is_ipv4() == inner.utp_is_v4()) else {
+        return if inner.cfg.utp == UtpMode::Only { None } else { tcp.await };
+    };
+    if inner.cfg.utp == UtpMode::Only {
+        return utp.connect(addr, ct).await.ok().map(PeerIo::Utp);
+    }
+    let tcp_failed = tokio::sync::Notify::new();
+    let tcp = async {
+        let r = tcp.await;
+        if r.is_none() {
+            tcp_failed.notify_one(); // refused or timed out: no reason to keep uTP waiting
+        }
+        r
+    };
+    let utp = async {
+        tokio::select! {
+            () = tokio::time::sleep(UTP_HEAD_START) => {}
+            () = tcp_failed.notified() => {}
+        }
+        utp.connect(addr, ct).await.ok().map(PeerIo::Utp)
+    };
+    tokio::pin!(tcp, utp);
+    let (mut tcp_done, mut utp_done) = (false, false);
+    while !(tcp_done && utp_done) {
+        tokio::select! {
+            r = &mut tcp, if !tcp_done => {
+                tcp_done = true;
+                if r.is_some() { return r; }
+            }
+            r = &mut utp, if !utp_done => {
+                utp_done = true;
+                if r.is_some() { return r; }
+            }
+        }
+    }
+    None
+}
+
+/// Connect to a peer and shake hands, encrypted or not as the policy says. When the policy allows
+/// both and one way fails, the other is tried on a new connection.
+async fn open_peer(inner: &Arc<Inner>, e: &Arc<Entry>, addr: SocketAddr) -> Option<(Secured<PeerIo>, Handshake)> {
+    let policy = inner.cfg.encryption;
+    for &encrypt in policy.attempts() {
+        let io = connect_peer(inner, addr).await?;
+        let shake = async {
+            let mut io = if encrypt {
+                mse::initiate(io, &e.t.info_hash, policy == Encryption::Require).await?
+            } else {
+                Secured::plain(io, Vec::new())
+            };
+            let theirs = greet(&e.t, &mut io).await?;
+            Ok::<_, PeerError>((io, theirs))
+        };
+        match timeout(inner.cfg.peer.handshake_timeout, shake).await {
+            Ok(Ok(opened)) => return Some(opened),
+            // the peer talks to us fine; it is just not one we want
+            Ok(Err(PeerError::SelfConnection | PeerError::InfoHashMismatch)) => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The handshake of an incoming connection, which shows by its first bytes whether it is encrypted.
+async fn greet_inbound(inner: &Arc<Inner>, mut sock: PeerIo) -> Option<(Secured<PeerIo>, Handshake)> {
+    let policy = inner.cfg.encryption;
+    // read until the bytes are a whole plaintext prefix, or cannot become one
+    let mut head = Vec::new();
+    while head.len() < mse::PLAIN_PREFIX.len() && mse::PLAIN_PREFIX.starts_with(&head) {
+        if sock.read_buf(&mut head).await.ok()? == 0 {
+            return None;
+        }
+    }
+    let (mut io, asked) = if head.starts_with(mse::PLAIN_PREFIX) {
+        if policy == Encryption::Require {
+            return None;
+        }
+        (Secured::plain(sock, head), None)
+    } else {
+        if policy == Encryption::Off {
+            return None;
+        }
+        let served: Vec<[u8; 20]> = inner.torrents.lock().unwrap().keys().copied().collect();
+        let (io, asked) = mse::accept(sock, head, &served, policy == Encryption::Require).await.ok()?;
+        (io, Some(asked))
+    };
+    let theirs = read_handshake(&mut io).await.ok()?;
+    // an encrypted connection was keyed for one torrent and must stay with it
+    if asked.is_some_and(|h| h != theirs.info_hash) {
+        return None;
+    }
+    Some((io, theirs))
+}
+
+/// One address's share of the accepted connections, given back when dropped.
+struct FromAddress(Arc<Inner>, IpAddr);
+impl FromAddress {
+    fn take(inner: &Arc<Inner>, ip: IpAddr) -> Option<Self> {
+        let ip = ip.to_canonical();
+        let mut held = inner.inbound.lock().unwrap();
+        let n = held.entry(ip).or_insert(0);
+        if *n >= inner.cfg.max_inbound_per_ip {
+            return None;
+        }
+        *n += 1;
+        Some(FromAddress(inner.clone(), ip))
+    }
+}
+impl Drop for FromAddress {
+    fn drop(&mut self) {
+        let mut held = self.0.inbound.lock().unwrap();
+        if let Some(n) = held.get_mut(&self.1) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                held.remove(&self.1);
+            }
+        }
+    }
+}
+
+async fn inbound(inner: Arc<Inner>, sock: PeerIo, remote: Option<SocketAddr>) -> Option<()> {
+    let _share = match remote {
+        Some(a) => Some(FromAddress::take(&inner, a.ip())?),
+        None => None,
+    };
+    let permit = inner.slots.clone().try_acquire_owned().ok()?;
+    let (sock, theirs) = timeout(inner.cfg.peer.handshake_timeout, greet_inbound(&inner, sock)).await.ok()??;
+    let e = inner.torrents.lock().unwrap().get(&theirs.info_hash)?.clone();
+    if !e.accepting() || e.peers.load(Ordering::Relaxed) >= inner.cfg.max_peers_per_torrent {
+        return None;
+    }
+    if !timeout(inner.cfg.peer.handshake_timeout, wait_ready(&e)).await.ok()? {
+        return None;
+    }
+    let live = Live::new(&e, None).with_transport(&sock, remote);
+    let cfg = peer_cfg(&inner);
+    let t = e.t.clone();
+    drive(inner, e, permit, live, async move {
+        let _ = accept_peer_with(t, sock, theirs, cfg, remote).await;
+    })
+    .await;
+    Some(())
+}
+
+/// Delete exactly `files` under `root`, then remove directories that became empty.
+/// Paths come from a validated torrent layout, so they cannot climb out of `root`.
+fn delete_torrent_files(root: &Path, files: &[PathBuf]) -> io::Result<()> {
+    for f in files {
+        match std::fs::remove_file(root.join(f)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    for f in files {
+        let mut dir = root.join(f);
+        while dir.pop() && dir != root && dir.starts_with(root) {
+            if std::fs::remove_dir(&dir).is_err() {
+                break; // not empty (or in use): leave it alone
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod lifetime_tests {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_removed_torrent_is_freed() {
+        let data = vec![5u8; 200_000];
+        let mut pieces = Vec::new();
+        for c in data.chunks(32768) {
+            pieces.extend_from_slice(&<sha1::Sha1 as sha1::Digest>::digest(c));
+        }
+        let mut meta =
+            format!("d4:infod6:lengthi200000e4:name1:p12:piece lengthi32768e6:pieces{}:", pieces.len()).into_bytes();
+        meta.extend(pieces);
+        meta.extend(b"ee");
+        let root = std::env::temp_dir().join(format!("tc-probe-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("s")).unwrap();
+        std::fs::write(root.join("s/p"), &data).unwrap();
+        let cfg = || EngineConfig {
+            listen: Some("127.0.0.1:0".parse().unwrap()),
+            dht: Some(crate::dht::DhtConfig {
+                bind: "127.0.0.1:0".parse().unwrap(),
+                bootstrap: vec![],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let seeder = Engine::start(cfg()).await.unwrap();
+        let s = seeder.add_torrent(&meta, root.join("s")).await.unwrap();
+        s.wait_complete().await;
+        let leecher = Engine::start(cfg()).await.unwrap();
+        let h = leecher.add_torrent(&meta, root.join("l")).await.unwrap();
+        h.add_peer(seeder.listen_addr().unwrap());
+        h.wait_complete().await;
+        let weak = Arc::downgrade(&h.entry);
+        leecher.remove_torrent(&h.info_hash(), true).await.unwrap();
+        drop(h);
+        // anything still holding it keeps its files open and its buffers allocated
+        for _ in 0..200 {
+            if weak.strong_count() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(weak.strong_count(), 0, "a removed torrent is still referenced");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

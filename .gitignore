@@ -1,0 +1,5 @@
+/target
+**/*.rs.bk
+# downloads and scratch data from running the CLI or the examples
+/downloads
+*.part
