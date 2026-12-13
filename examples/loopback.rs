@@ -175,7 +175,9 @@ async fn main() {
     }
     #[cfg(feature = "stats")]
     if !quiet {
-        use rustorrent::stats::*;
+        use rustorrent::stats::{
+            get, PIECES_FINISHED, SERVE_CALLS, SERVE_REQS, SOCK_READS, SOCK_READ_BYTES, SOCK_WRITES, SOCK_WRITE_BYTES,
+        };
         let (sc, sr) = (get(&SERVE_CALLS), get(&SERVE_REQS));
         let (rd, rb) = (get(&SOCK_READS), get(&SOCK_READ_BYTES));
         let (wr, wb) = (get(&SOCK_WRITES), get(&SOCK_WRITE_BYTES));

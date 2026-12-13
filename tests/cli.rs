@@ -274,10 +274,11 @@ async fn seed_mode_keeps_serving_after_it_has_the_data() {
     let got = tokio::time::timeout(Duration::from_secs(20), h.wait_complete()).await;
     let alive = child.try_wait().unwrap().is_none();
     let _ = child.kill();
-    let _ = child.wait();
+    let child = tokio::task::spawn_blocking(move || child.wait().map(|_| child)).await.unwrap();
+    drop(child);
     let mut errtext = String::new();
     let _ = std::io::Read::read_to_string(&mut stderr, &mut errtext);
-    std::thread::sleep(Duration::from_millis(100));
+    tokio::time::sleep(Duration::from_millis(100)).await;
     let ctx = format!("\nCLI stdout:\n{}\nCLI stderr:\n{errtext}\nleecher: {:?}", said.lock().unwrap(), h.stats());
     got.unwrap_or_else(|_| panic!("the seeding CLI did not serve the leecher{ctx}"));
     assert!(alive, "--seed must not exit after finishing{ctx}");
@@ -437,7 +438,7 @@ async fn seed_ratio_serves_until_the_ratio_then_exits_successfully() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     };
     assert!(status.success(), "exit {status:?}");
-    std::thread::sleep(Duration::from_millis(100));
+    tokio::time::sleep(Duration::from_millis(100)).await;
     let text = said.lock().unwrap().clone();
     assert!(text.contains("stopped seeding ratio.bin: share ratio reached"), "{text}");
     assert_eq!(std::fs::read(ld.join("ratio.bin")).unwrap(), data);
@@ -914,7 +915,7 @@ async fn a_tuning_flag_really_changes_behaviour_not_just_parsing() {
             ["--no-listen", "--no-dht", "--no-pex", "--json", "-d", "150k", "--peer", &peer, "-o", p(&dl), p(&tf)]
                 .map(String::from)
                 .to_vec();
-        a.extend(extra.iter().map(|x| x.to_string()));
+        a.extend(extra.iter().map(ToString::to_string));
         tokio::task::spawn_blocking(move || {
             let a: Vec<&str> = a.iter().map(String::as_str).collect();
             run(&a, 120)

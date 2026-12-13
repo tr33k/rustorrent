@@ -9,22 +9,24 @@ from=20190101000000Z
 to=21190101000000Z
 
 ca() { # name, common name
-    openssl req -x509 -newkey rsa:2048 -nodes -sha256 -keyout "$work/$1.key" -out "$1.pem" -subj "/CN=$2" \
+    local name=$1 common_name=$2
+    openssl req -x509 -newkey rsa:2048 -nodes -sha256 -keyout "$work/$name.key" -out "$name.pem" -subj "/CN=$common_name" \
         -not_before $from -not_after $to \
         -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign"
 }
 leaf() { # name, issuer, names, expiry
+    local name=$1 issuer=$2 names=$3 expiry=$4
     cat > "$work/ext" <<X
 basicConstraints=CA:FALSE
 keyUsage=digitalSignature,keyEncipherment
 extendedKeyUsage=serverAuth
-subjectAltName=$3
+subjectAltName=$names
 X
-    openssl req -new -newkey rsa:2048 -nodes -keyout "$work/$1.key" -out "$work/$1.csr" -subj "/CN=leaf"
-    local key="$work/$2.key"
-    openssl x509 -req -sha256 -in "$work/$1.csr" -CA "$2.pem" -CAkey "$key" -CAcreateserial \
-        -CAserial "$work/serial" -not_before $from -not_after "$4" -extfile "$work/ext" -out "$work/$1.pem"
-    openssl pkcs12 -export -inkey "$work/$1.key" -in "$work/$1.pem" -certfile "$2.pem" -out "$1.p12" \
+    openssl req -new -newkey rsa:2048 -nodes -keyout "$work/$name.key" -out "$work/$name.csr" -subj "/CN=leaf"
+    local key="$work/$issuer.key"
+    openssl x509 -req -sha256 -in "$work/$name.csr" -CA "$issuer.pem" -CAkey "$key" -CAcreateserial \
+        -CAserial "$work/serial" -not_before $from -not_after "$expiry" -extfile "$work/ext" -out "$work/$name.pem"
+    openssl pkcs12 -export -inkey "$work/$name.key" -in "$work/$name.pem" -certfile "$issuer.pem" -out "$name.p12" \
         -passout pass:test
 }
 

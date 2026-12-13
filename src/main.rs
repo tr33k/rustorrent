@@ -221,7 +221,7 @@ async fn add_input(engine: &Engine, dir: &Path, input: &str, how: AddOptions) ->
     if cli::is_magnet(input) {
         engine.add_magnet_with(input, dir, how).await
     } else {
-        let bytes = std::fs::read(input)?;
+        let bytes = tokio::fs::read(input).await?;
         engine.add_torrent_with(&bytes, dir, how).await
     }
 }
@@ -766,7 +766,7 @@ async fn run(o: Options) -> ExitCode {
 
     let mut tls = rustorrent::tracker::TlsConfig::default();
     for path in &o.ca_certs {
-        match std::fs::read(path) {
+        match tokio::fs::read(path).await {
             Ok(b) => tls.extra_roots.push(b),
             Err(e) => {
                 out.err(&format!("cannot read {}: {e}", path.display()));
@@ -776,7 +776,7 @@ async fn run(o: Options) -> ExitCode {
     }
     let ip_filter = match &o.ip_filter {
         Some(path) => {
-            let read = std::fs::read_to_string(path).map_err(|e| e.to_string());
+            let read = tokio::fs::read_to_string(path).await.map_err(|e| e.to_string());
             match read.and_then(|t| IpFilter::parse(&t).map_err(|n| format!("line {n} is not an address range"))) {
                 Ok(f) => Some(std::sync::Arc::new(f)),
                 // running unfiltered when a filter was asked for would be the worst answer
@@ -833,7 +833,7 @@ async fn run(o: Options) -> ExitCode {
             j.s("event", "listening").u("port", u64::from(a.port()))
         });
     }
-    if let Err(e) = std::fs::create_dir_all(&o.output) {
+    if let Err(e) = tokio::fs::create_dir_all(&o.output).await {
         out.err(&format!("cannot create {}: {e}", o.output.display()));
         return ExitCode::FAILURE;
     }

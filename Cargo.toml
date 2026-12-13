@@ -15,7 +15,7 @@ exclude = ["/.github", "/scripts", "/justfile"]
 sha1 = "0.10"
 # Only for the UDP socket buffer sizes uTP needs; already in the tree as a dependency of tokio.
 socket2 = "0.5"
-tokio = { version = "=1.43.1", features = ["rt", "rt-multi-thread", "net", "io-util", "time", "sync", "macros", "signal"] }
+tokio = { version = "=1.43.1", features = ["rt", "rt-multi-thread", "net", "io-util", "time", "sync", "macros", "signal", "fs"] }
 # HTTPS trackers use the operating system's TLS stack (SChannel on Windows, Security.framework on macOS,
 # OpenSSL on Linux): no bundled crypto, and the system's trusted roots apply.
 native-tls = { version = "0.2", optional = true }

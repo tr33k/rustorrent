@@ -1636,7 +1636,7 @@ pub fn client_name(peer_id: &[u8; 20]) -> Option<String> {
         return None;
     }
     let digits = &peer_id[3..7];
-    if !digits.iter().all(|b| b.is_ascii_alphanumeric()) {
+    if !digits.iter().all(u8::is_ascii_alphanumeric) {
         return None;
     }
     let code = std::str::from_utf8(&peer_id[1..3]).ok()?;

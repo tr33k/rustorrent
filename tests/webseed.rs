@@ -168,8 +168,8 @@ async fn useless(tag: &str, how: Behaviour, local: bool) -> usize {
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert_eq!(h.stats().pieces_have, 0);
     let _ = std::fs::remove_dir_all(d);
-    let n = s.asked.lock().unwrap().len();
-    n
+    // `return`, so the lock is released before `s` goes away
+    return s.asked.lock().unwrap().len();
 }
 
 #[tokio::test]
