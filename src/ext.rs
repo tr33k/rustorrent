@@ -1,8 +1,12 @@
 //! Extension protocol (BEP 10) and metadata exchange (BEP 9): lets a peer that only has an
 //! info-hash (from a magnet link) download the torrent's `info` dictionary from other peers.
 use crate::bencode::{self, Value};
+use crate::merkle::{self, Hash};
+use crate::sha256::sha256;
+use crate::wire::HashSpec;
 use crate::wire::{Handshake, Message};
 use sha1::{Digest, Sha1};
+use std::collections::HashMap;
 use std::fmt;
 use std::io;
 use std::net::SocketAddr;
@@ -12,6 +16,9 @@ use tokio::net::TcpStream;
 use tokio::time::timeout;
 
 /// The id we ask peers to use for ut_metadata messages sent to us.
+/// Most piece hashes fetched for one torrent (64 MiB of them), and requests outstanding at once.
+const MAX_LAYER_HASHES: usize = 2 << 20;
+const MAX_HASH_REQUESTS: usize = 32;
 pub const UT_METADATA: u8 = 1;
 /// Metadata travels in pieces of this size (the last one may be shorter).
 pub const METADATA_PIECE: usize = 16 * 1024;
@@ -179,6 +186,32 @@ pub async fn fetch_metadata_from<IO>(io: IO, info_hash: [u8; 20], peer_id: [u8; 
 where
     IO: AsyncRead + AsyncWrite + Unpin,
 {
+    Ok(fetch_torrent_from(io, info_hash, None, peer_id).await?.info)
+}
+
+/// What a magnet link's swarm gives us: the info dictionary and, for a v2 torrent, its piece layers.
+pub(crate) struct Fetched {
+    pub info: Vec<u8>,
+    pub layers: Vec<(Hash, Vec<Hash>)>,
+}
+
+/// SHA-1 for a v1 info hash, truncated SHA-256 for a v2 one; the whole SHA-256 when the link gave it.
+fn is_info(info: &[u8], info_hash: &[u8; 20], full: Option<&Hash>) -> bool {
+    match full {
+        Some(full) if info_hash[..] == full[..20] => sha256(info) == *full,
+        _ => Sha1::digest(info).as_slice() == info_hash || sha256(info)[..20] == info_hash[..],
+    }
+}
+
+pub(crate) async fn fetch_torrent_from<IO>(
+    io: IO,
+    info_hash: [u8; 20],
+    info_hash_v2: Option<Hash>,
+    peer_id: [u8; 20],
+) -> Result<Fetched, MetadataError>
+where
+    IO: AsyncRead + AsyncWrite + Unpin,
+{
     let (mut rd, mut wr) = tokio::io::split(io);
     wr.write_all(&Handshake::new(info_hash, peer_id).encode()).await?;
     wr.flush().await?;
@@ -273,13 +306,99 @@ where
         inbuf.drain(..pos);
         if peer.is_some() && have == pieces.len() {
             let info: Vec<u8> = pieces.into_iter().flatten().flatten().collect();
-            return if Sha1::digest(&info).as_slice() == info_hash { Ok(info) } else { Err(MetadataError::BadHash) };
+            if !is_info(&info, &info_hash, info_hash_v2.as_ref()) {
+                return Err(MetadataError::BadHash);
+            }
+            let layers = fetch_layers(&mut rd, &mut wr, &mut inbuf, &info).await?;
+            return Ok(Fetched { info, layers });
         }
         inbuf.reserve(32 * 1024);
         if rd.read_buf(&mut inbuf).await? == 0 {
             return Err(MetadataError::Io(io::ErrorKind::UnexpectedEof.into()));
         }
     }
+}
+
+/// Ask for the piece layers a v2 info dictionary needs, and check each against its file's root.
+async fn fetch_layers<R, W>(
+    rd: &mut R,
+    wr: &mut W,
+    inbuf: &mut Vec<u8>,
+    info: &[u8],
+) -> Result<Vec<(Hash, Vec<Hash>)>, MetadataError>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let (piece_length, need) =
+        crate::metainfo::layers_needed(info).map_err(|_| MetadataError::Protocol("unusable v2 info dictionary"))?;
+    let base_layer = (piece_length / merkle::LEAF as u64).max(1).trailing_zeros();
+    let total: usize = need.iter().map(|l| l.pieces).sum();
+    if total > MAX_LAYER_HASHES {
+        return Err(MetadataError::Protocol("piece layers are implausibly large"));
+    }
+    let mut layers: Vec<(Hash, Vec<Hash>)> = need.iter().map(|l| (l.root, vec![[0; 32]; l.pieces])).collect();
+    let mut wanted = need.iter().enumerate().flat_map(|(file, l)| {
+        let length = l.pieces.next_power_of_two().min(merkle::MAX_REQUEST as usize);
+        (0..l.pieces).step_by(length).map(move |index| (file, index, length))
+    });
+    let mut asked: HashMap<HashSpec, (usize, usize)> = HashMap::new();
+    loop {
+        let mut req = Vec::new();
+        while asked.len() < MAX_HASH_REQUESTS {
+            let Some((file, index, length)) = wanted.next() else { break };
+            let spec = HashSpec {
+                pieces_root: need[file].root,
+                base_layer,
+                index: index as u32,
+                length: length as u32,
+                proof_layers: 0,
+            };
+            asked.insert(spec, (file, index));
+            Message::HashRequest(spec).encode_into(&mut req);
+        }
+        if asked.is_empty() {
+            break;
+        }
+        if !req.is_empty() {
+            wr.write_all(&req).await?;
+            wr.flush().await?;
+        }
+        let mut pos = 0;
+        while let Some((m, used)) = Message::decode(&inbuf[pos..])? {
+            pos += used;
+            match m {
+                Message::Hashes { spec, hashes } => {
+                    let Some((file, index)) = asked.remove(&spec) else { continue };
+                    if hashes.len() < spec.length as usize * 32 {
+                        return Err(MetadataError::Protocol("too few hashes"));
+                    }
+                    // what lies past the end of the file is padding, and not kept
+                    let room = &mut layers[file].1[index..];
+                    for (to, from) in room.iter_mut().zip(hashes.as_chunks::<32>().0.iter().take(spec.length as usize))
+                    {
+                        *to = *from;
+                    }
+                }
+                Message::HashReject(spec) if asked.contains_key(&spec) => return Err(MetadataError::Rejected),
+                _ => {}
+            }
+        }
+        inbuf.drain(..pos);
+        if pos == 0 {
+            inbuf.reserve(32 * 1024);
+            if rd.read_buf(inbuf).await? == 0 {
+                return Err(MetadataError::Io(io::ErrorKind::UnexpectedEof.into()));
+            }
+        }
+    }
+    let pad = merkle::zero_root(base_layer);
+    for (root, layer) in &layers {
+        if merkle::root(layer.clone(), layer.len().next_power_of_two(), pad) != *root {
+            return Err(MetadataError::BadHash);
+        }
+    }
+    Ok(layers)
 }
 
 #[cfg(test)]

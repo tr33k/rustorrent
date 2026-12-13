@@ -8,12 +8,17 @@ const MAX_PEERS: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Magnet {
+    /// The v1 hash (`btih`); for a v2-only link, the first 20 bytes of the v2 one.
     pub info_hash: [u8; 20],
+    /// The SHA-256 of a `btmh` link (BEP 52).
+    pub info_hash_v2: Option<[u8; 32]>,
     /// Display name (`dn`); only a hint, never used as a file name.
     pub name: Option<String>,
     pub trackers: Vec<String>,
     /// Explicit peers (`x.pe`).
     pub peers: Vec<SocketAddr>,
+    /// Web seeds (`ws`).
+    pub web_seeds: Vec<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -104,6 +109,16 @@ fn decode_base32_20(s: &str) -> Option<[u8; 20]> {
     out.try_into().ok()
 }
 
+/// A `btmh` value: a multihash, here always SHA-256 (code 0x12, length 0x20) in hex.
+fn decode_multihash(s: &str) -> Option<[u8; 32]> {
+    let digits = s.strip_prefix("1220").filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))?;
+    let mut out = [0u8; 32];
+    for (i, o) in out.iter_mut().enumerate() {
+        *o = u8::from_str_radix(&digits[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
 pub fn parse(uri: &str) -> Result<Magnet, MagnetError> {
     if uri.len() > MAX_URI {
         return Err(MagnetError::TooLong);
@@ -112,7 +127,14 @@ pub fn parse(uri: &str) -> Result<Magnet, MagnetError> {
     let query =
         uri.get(..8).filter(|p| p.eq_ignore_ascii_case("magnet:?")).map(|_| &uri[8..]).ok_or(MagnetError::NotMagnet)?;
     let mut hash = None;
-    let mut m = Magnet { info_hash: [0; 20], name: None, trackers: Vec::new(), peers: Vec::new() };
+    let mut m = Magnet {
+        info_hash: [0; 20],
+        info_hash_v2: None,
+        name: None,
+        trackers: Vec::new(),
+        peers: Vec::new(),
+        web_seeds: Vec::new(),
+    };
     let mut saw_btih = false;
     for kv in query.split('&') {
         let Some((k, v)) = kv.split_once('=') else { continue };
@@ -124,10 +146,14 @@ pub fn parse(uri: &str) -> Result<Magnet, MagnetError> {
                     if hash.is_none() {
                         hash = decode_hex20(h).or_else(|| decode_base32_20(h));
                     }
+                } else if let Some(h) = v.strip_prefix("urn:btmh:").or_else(|| v.strip_prefix("URN:BTMH:")) {
+                    saw_btih = true;
+                    m.info_hash_v2 = m.info_hash_v2.or_else(|| decode_multihash(h));
                 }
             }
             "dn" if m.name.is_none() => m.name = Some(v.chars().filter(|c| !c.is_control()).take(200).collect()),
             "tr" if m.trackers.len() < MAX_TRACKERS && !v.is_empty() => m.trackers.push(v),
+            "ws" if m.web_seeds.len() < 4 && !v.is_empty() => m.web_seeds.push(v),
             "x.pe" if m.peers.len() < MAX_PEERS => {
                 if let Ok(a) = v.parse::<SocketAddr>() {
                     m.peers.push(a);
@@ -136,7 +162,8 @@ pub fn parse(uri: &str) -> Result<Magnet, MagnetError> {
             _ => {}
         }
     }
-    match hash {
+    // a hybrid link carries both: the v1 swarm is the one joined
+    match hash.or_else(|| m.info_hash_v2.map(|h| h[..20].try_into().unwrap())) {
         Some(h) => {
             m.info_hash = h;
             Ok(m)
@@ -148,6 +175,21 @@ pub fn parse(uri: &str) -> Result<Magnet, MagnetError> {
 
 /// Wrap a downloaded `info` dictionary into a complete .torrent file (with the magnet's trackers).
 pub fn to_torrent(info: &[u8], trackers: &[String]) -> Vec<u8> {
+    to_torrent_with(info, trackers, &[])
+}
+
+/// [`to_torrent`] that also carries web seeds.
+pub fn to_torrent_with(info: &[u8], trackers: &[String], web_seeds: &[String]) -> Vec<u8> {
+    assemble(info, trackers, web_seeds, &[])
+}
+
+/// [`to_torrent_with`] plus the piece layers of a v2 torrent.
+pub(crate) fn assemble(
+    info: &[u8],
+    trackers: &[String],
+    web_seeds: &[String],
+    layers: &[([u8; 32], Vec<[u8; 32]>)],
+) -> Vec<u8> {
     fn bstr(out: &mut Vec<u8>, s: &[u8]) {
         out.extend_from_slice(s.len().to_string().as_bytes());
         out.push(b':');
@@ -168,6 +210,24 @@ pub fn to_torrent(info: &[u8], trackers: &[String]) -> Vec<u8> {
     }
     t.extend_from_slice(b"4:info");
     t.extend_from_slice(info);
+    if !layers.is_empty() {
+        let mut sorted: Vec<_> = layers.iter().collect();
+        sorted.sort_by_key(|(root, _)| *root);
+        sorted.dedup_by_key(|(root, _)| *root);
+        t.extend_from_slice(b"12:piece layersd");
+        for (root, layer) in sorted {
+            bstr(&mut t, root);
+            bstr(&mut t, &layer.concat());
+        }
+        t.push(b'e');
+    }
+    if !web_seeds.is_empty() {
+        t.extend_from_slice(b"8:url-listl");
+        for u in web_seeds {
+            bstr(&mut t, u.as_bytes());
+        }
+        t.push(b'e');
+    }
     t.push(b'e');
     t
 }
@@ -200,11 +260,26 @@ mod tests {
     }
 
     #[test]
+    fn v2_and_hybrid_links() {
+        let full = "ab".repeat(32);
+        let m = parse(&format!("magnet:?xt=urn:btmh:1220{full}")).unwrap();
+        assert_eq!((m.info_hash, m.info_hash_v2), ([0xab; 20], Some([0xab; 32])));
+        // with both, the v1 swarm is the one joined, whichever comes first
+        for link in [
+            format!("magnet:?xt=urn:btih:{HEX}&xt=urn:btmh:1220{full}"),
+            format!("magnet:?xt=urn:btmh:1220{full}&xt=urn:btih:{HEX}"),
+        ] {
+            let m = parse(&link).unwrap();
+            assert_eq!((m.info_hash, m.info_hash_v2), (want(), Some([0xab; 32])));
+        }
+    }
+
+    #[test]
     fn rejects_bad_links() {
         assert_eq!(parse("http://example.com"), Err(MagnetError::NotMagnet));
         assert_eq!(parse(""), Err(MagnetError::NotMagnet));
         assert_eq!(parse("magnet:?dn=x"), Err(MagnetError::NoInfoHash));
-        assert_eq!(parse("magnet:?xt=urn:btmh:1220abcd"), Err(MagnetError::NoInfoHash));
+        assert_eq!(parse("magnet:?xt=urn:btmh:1220abcd"), Err(MagnetError::BadInfoHash));
         assert_eq!(parse("magnet:?xt=urn:btih:zzzz"), Err(MagnetError::BadInfoHash));
         assert_eq!(parse(&format!("magnet:?xt=urn:btih:{}", &HEX[..39])), Err(MagnetError::BadInfoHash));
         assert_eq!(parse(&format!("magnet:?xt=urn:btih:{}", "!".repeat(40))), Err(MagnetError::BadInfoHash));

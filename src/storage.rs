@@ -14,6 +14,8 @@ pub struct FileSpan {
     pub path: PathBuf,
     pub offset: u64,
     pub length: u64,
+    /// A padding file: reads as zeros, writes are dropped, nothing exists on disk.
+    pub pad: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -21,6 +23,8 @@ pub struct Layout {
     pub piece_length: u64,
     pub total: u64,
     pub files: Vec<FileSpan>,
+    /// Every file starts on a piece boundary and its last piece is short (BEP 52).
+    pub aligned: bool,
 }
 
 /// One contiguous run inside a single file.
@@ -70,10 +74,11 @@ impl Layout {
                     p.push(&m.name);
                 }
                 f.path.iter().for_each(|c| p.push(c));
-                FileSpan { path: p, offset: f.offset, length: f.length }
+                FileSpan { path: p, offset: f.offset, length: f.length, pad: f.pad }
             })
             .collect();
-        Layout { piece_length: m.piece_length, total: m.total_length, files }
+        let total = m.files.iter().map(|f| f.offset + f.length).max().unwrap_or(0);
+        Layout { piece_length: m.piece_length, total, files, aligned: m.v2.is_some() }
     }
 
     pub fn num_pieces(&self) -> usize {
@@ -83,7 +88,13 @@ impl Layout {
         i as u64 * self.piece_length
     }
     pub fn piece_len(&self, i: usize) -> u64 {
-        self.piece_length.min(self.total.saturating_sub(self.piece_offset(i)))
+        let start = self.piece_offset(i);
+        let mut end = self.total;
+        if self.aligned {
+            let at = self.files.partition_point(|f| f.offset + f.length <= start);
+            end = self.files.get(at).map_or(start, |f| f.offset + f.length);
+        }
+        self.piece_length.min(end.saturating_sub(start))
     }
 
     /// Split `[offset, offset+len)` into per-file runs (skipping zero-length files).
@@ -244,7 +255,7 @@ impl FileStorage {
     /// Create every wanted file (including empty ones) at its final size. Sparse where the OS allows.
     pub fn prepare(&self) -> io::Result<()> {
         for i in 0..self.layout.files.len() {
-            if !self.is_skipped(i) {
+            if !self.is_skipped(i) && !self.layout.files[i].pad {
                 self.preallocate(i)?;
             }
         }
@@ -305,6 +316,9 @@ impl Storage for FileStorage {
         for s in self.layout.segments(offset, data.len() as u64) {
             let bytes = &data[done..done + s.len as usize];
             done += s.len as usize;
+            if self.layout.files[s.file].pad {
+                continue;
+            }
             if let (true, Some(part)) = (self.is_skipped(s.file), &self.part) {
                 let span = &self.layout.files[s.file];
                 let mut part = part.lock().unwrap();
@@ -325,6 +339,10 @@ impl Storage for FileStorage {
         for s in self.layout.segments(offset, buf.len() as u64) {
             let out = &mut buf[done..done + s.len as usize];
             done += s.len as usize;
+            if self.layout.files[s.file].pad {
+                out.fill(0);
+                continue;
+            }
             if let Some(part) = &self.part {
                 let part = part.lock().unwrap();
                 if !part.is_empty() && part.read(self.layout.files[s.file].offset + s.file_offset, out)? {
@@ -348,12 +366,12 @@ mod tests {
             .iter()
             .enumerate()
             .map(|(i, &l)| {
-                let f = FileSpan { path: PathBuf::from(format!("d/f{i}")), offset: off, length: l };
+                let f = FileSpan { path: PathBuf::from(format!("d/f{i}")), offset: off, length: l, pad: false };
                 off += l;
                 f
             })
             .collect();
-        Layout { piece_length: piece, total: off, files }
+        Layout { piece_length: piece, total: off, files, aligned: false }
     }
 
     #[test]

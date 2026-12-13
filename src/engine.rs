@@ -11,7 +11,7 @@
 //! # Ok(()) }
 //! ```
 use crate::dht::{Announced, Dht, DhtConfig};
-use crate::ext::fetch_metadata_from;
+use crate::ext::{fetch_torrent_from, Fetched};
 use crate::magnet::{self, Magnet};
 use crate::metainfo::{self, Metainfo};
 use crate::mse::{self, Encryption, Secured};
@@ -23,11 +23,12 @@ use crate::torrent::{flag, generate_peer_id, Limits, Torrent};
 use crate::tracker::{AnnounceParams, Event, TrackerList};
 use crate::upnp::{Gateway, Protocol, UpnpConfig, UpnpError};
 use crate::utp::{UtpConfig, UtpSocket, UtpStream};
+use crate::webseed;
 use crate::wire::Handshake;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -100,12 +101,20 @@ const UTP_HEAD_START: Duration = Duration::from_millis(750);
 pub struct EngineConfig {
     /// Address to accept inbound peers on. `None` = outbound connections only.
     pub listen: Option<SocketAddr>,
+    /// Also listen on IPv6, on the same port, and run a second DHT node there (BEP 32). It mirrors an IPv4
+    /// `listen` address: every interface for `0.0.0.0`, `::1` for `127.0.0.1`, nothing for any other. A machine
+    /// without IPv6 is not an error.
+    pub ipv6: bool,
     pub peer: PeerConfig,
     pub max_peers_per_torrent: usize,
     /// Total simultaneous peer connections across all torrents.
     pub max_connections: usize,
     /// Connections accepted from one address at a time, so that one host cannot take every slot.
     pub max_inbound_per_ip: usize,
+    /// Download from the web servers a torrent lists (BEP 19).
+    pub web_seeds: bool,
+    /// Let those servers be on this machine or its link. Off by default, since the torrent chooses the URL.
+    pub web_seeds_local: bool,
     /// Send/receive buffer for peer sockets. ~1 MiB measurably helps deep request windows.
     pub socket_buffer: u32,
     /// Threads used to hash-check existing data when a torrent is added.
@@ -159,10 +168,13 @@ impl Default for EngineConfig {
     fn default() -> Self {
         EngineConfig {
             listen: None,
+            ipv6: true,
             peer: PeerConfig::default(),
             max_peers_per_torrent: 50,
             max_connections: 200,
             max_inbound_per_ip: 16,
+            web_seeds: true,
+            web_seeds_local: false,
             socket_buffer: 1 << 20,
             recheck_threads: 4,
             connect_timeout: Duration::from_secs(10),
@@ -285,6 +297,7 @@ fn forwarded_ports(inner: &Inner) -> Vec<(Protocol, u16)> {
     if inner.cfg.utp != UtpMode::Only {
         ports.extend(inner.local_addr.map(|a| (Protocol::Tcp, a.port())));
     }
+    // a router's port forwarding is for IPv4; IPv6 needs none
     let utp = inner.utp.as_ref().and_then(|u| u.local_addr().ok()).map(|a| a.port());
     let dht = inner.dht.as_ref().map(|d| d.local_addr().port());
     for port in [utp, dht].into_iter().flatten() {
@@ -409,7 +422,7 @@ fn check_selection(p: &[Priority]) -> Result<(), EngineError> {
 fn piece_priorities(layout: &Layout, files: &[Priority]) -> Vec<Priority> {
     let mut pieces = vec![Priority::Skip; layout.num_pieces()];
     for (f, &p) in layout.files.iter().zip(files) {
-        if f.length == 0 {
+        if f.length == 0 || f.pad {
             continue;
         }
         let first = (f.offset / layout.piece_length) as usize;
@@ -574,6 +587,11 @@ struct Inner {
     shutdown: watch::Sender<bool>,
     slots: Arc<Semaphore>,
     dht: Option<Dht>,
+    /// The IPv6 node, with a routing table of its own.
+    dht6: Option<Dht>,
+    /// The IPv6 TCP listener's address, and the uTP socket beside it.
+    local_addr6: Option<SocketAddr>,
+    utp6: Option<UtpSocket>,
     /// Speed limits shared by every torrent.
     global: Limits,
     /// The uTP socket, when uTP is on and its UDP socket could be bound.
@@ -586,10 +604,87 @@ struct Inner {
 }
 
 impl Inner {
-    /// The uTP socket speaks one address family; peers of the other family are reached over TCP only.
-    fn utp_is_v4(&self) -> bool {
-        self.utp.as_ref().and_then(|u| u.local_addr().ok()).is_some_and(|a| a.is_ipv4())
+    /// The uTP socket that can reach `addr`, if any: each speaks one address family.
+    fn utp_for(&self, addr: SocketAddr) -> Option<&UtpSocket> {
+        [&self.utp, &self.utp6]
+            .into_iter()
+            .flatten()
+            .find(|u| u.local_addr().is_ok_and(|a| a.is_ipv4() == addr.is_ipv4()))
     }
+
+    fn dhts(&self) -> impl Iterator<Item = &Dht> {
+        [&self.dht, &self.dht6].into_iter().flatten()
+    }
+}
+
+/// Everything IPv6 (see [`EngineConfig::ipv6`]). Each part is optional: what cannot be bound is left out.
+#[derive(Default)]
+struct Ipv6Side {
+    listener: Option<tokio::net::TcpListener>,
+    local_addr: Option<SocketAddr>,
+    utp: Option<UtpSocket>,
+    dht: Option<Dht>,
+}
+
+impl Ipv6Side {
+    async fn open(cfg: &EngineConfig, local_addr: Option<SocketAddr>, with_dht: bool) -> Self {
+        let mirror = |ip: IpAddr| match ip {
+            IpAddr::V4(v) if v.is_unspecified() => Some(IpAddr::V6(Ipv6Addr::UNSPECIFIED)),
+            IpAddr::V4(v) if v == Ipv4Addr::LOCALHOST => Some(IpAddr::V6(Ipv6Addr::LOCALHOST)),
+            _ => None,
+        };
+        let mut six = Ipv6Side::default();
+        let (Some(listen), Some(local), true) = (cfg.listen, local_addr, cfg.ipv6) else { return six };
+        let Some(ip) = mirror(listen.ip()) else { return six };
+        let want = SocketAddr::new(ip, local.port());
+        if cfg.utp != UtpMode::Only {
+            six.listener = listen_v6_only(want, cfg.socket_buffer as usize).ok();
+            six.local_addr = six.listener.as_ref().and_then(|l| l.local_addr().ok());
+        }
+        // the DHT shares the uTP socket when their ports agree, as on IPv4
+        let dht_cfg = cfg.dht.as_ref().filter(|_| with_dht).and_then(|d| {
+            let bind = SocketAddr::new(mirror(d.bind.ip())?, d.bind.port());
+            Some(crate::dht::DhtConfig { bind, ..d.clone() })
+        });
+        let mut dht_feed = None;
+        if cfg.utp != UtpMode::Off {
+            six.utp = crate::utp::bind_udp_one_family(want, cfg.socket_buffer as usize).ok().map(|sock| {
+                let sock = Arc::new(sock);
+                let share = dht_cfg.as_ref().is_some_and(|d| d.bind == want);
+                let feed = share.then(|| {
+                    let (tx, rx) = mpsc::channel(1024);
+                    dht_feed = Some((sock.clone(), rx));
+                    tx
+                });
+                UtpSocket::new(sock, cfg.utp_config.clone(), feed)
+            });
+            if cfg.utp == UtpMode::Only {
+                six.local_addr = six.utp.as_ref().and_then(|u| u.local_addr().ok());
+            }
+        }
+        six.dht = match (dht_cfg, dht_feed) {
+            (Some(d), Some((sock, rx))) => Dht::start_shared(d, sock, rx).ok(),
+            (Some(d), None) => Dht::start(d).await.ok(),
+            (None, _) => None,
+        };
+        six
+    }
+}
+
+fn listen_v6_only(addr: SocketAddr, buffer: usize) -> io::Result<tokio::net::TcpListener> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let s = Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP))?;
+    s.set_only_v6(true)?;
+    #[cfg(unix)]
+    s.set_reuse_address(true)?;
+    if buffer > 0 {
+        s.set_send_buffer_size(buffer).ok();
+        s.set_recv_buffer_size(buffer).ok();
+    }
+    s.bind(&addr.into())?;
+    s.listen(1024)?;
+    s.set_nonblocking(true)?;
+    tokio::net::TcpListener::from_std(s.into())
 }
 
 /// Counts a tracker loop while it lives, so [`Engine::shutdown_graceful`] can wait for the farewell announces.
@@ -668,6 +763,7 @@ impl Engine {
             (Some(d), None) => Some(Dht::start(d).await.map_err(dht_err)?),
             (None, _) => None,
         };
+        let six = Ipv6Side::open(&cfg, local_addr, dht.is_some()).await;
         let global = Limits::new(cfg.download_limit, cfg.upload_limit);
         let inner = Arc::new(Inner {
             slots: Arc::new(Semaphore::new(cfg.max_connections.max(1))),
@@ -677,6 +773,9 @@ impl Engine {
             local_addr,
             shutdown: watch::channel(false).0,
             dht,
+            dht6: six.dht,
+            local_addr6: six.local_addr,
+            utp6: six.utp,
             global,
             utp,
             tracker_loops: watch::channel(0).0,
@@ -697,11 +796,15 @@ impl Engine {
                 });
             }
         }
-        if let Some(l) = listener {
+        for l in [listener, six.listener].into_iter().flatten() {
             tokio::spawn(accept_loop(inner.clone(), l));
         }
-        if inner.utp.is_some() && inner.cfg.listen.is_some() {
-            tokio::spawn(utp_accept_loop(inner.clone()));
+        if inner.cfg.listen.is_some() {
+            for (v6, on) in [(false, inner.utp.is_some()), (true, inner.utp6.is_some())] {
+                if on {
+                    tokio::spawn(utp_accept_loop(inner.clone(), v6));
+                }
+            }
         }
         Ok(Engine { inner })
     }
@@ -720,7 +823,7 @@ impl Engine {
     }
     /// uTP connections currently open (including ones lingering after they ended).
     pub fn utp_connections(&self) -> usize {
-        self.inner.utp.as_ref().map_or(0, UtpSocket::connections)
+        [&self.inner.utp, &self.inner.utp6].into_iter().flatten().map(UtpSocket::connections).sum()
     }
     pub fn peer_id(&self) -> [u8; 20] {
         self.inner.peer_id
@@ -742,6 +845,14 @@ impl Engine {
     /// The DHT node, if enabled.
     pub fn dht(&self) -> Option<&Dht> {
         self.inner.dht.as_ref()
+    }
+    /// The IPv6 DHT node (BEP 32).
+    pub fn dht6(&self) -> Option<&Dht> {
+        self.inner.dht6.as_ref()
+    }
+    /// Where IPv6 peers can reach us, when [`EngineConfig::ipv6`] could be honoured.
+    pub fn listen_addr6(&self) -> Option<SocketAddr> {
+        self.inner.local_addr6
     }
 
     /// Load a torrent. Existing files in `dir` are hash-checked in the background (state `Checking`),
@@ -830,7 +941,23 @@ impl Engine {
             tracker_loop(inner, e).await;
         });
         tokio::spawn(seed_loop(self.inner.clone(), entry.clone()));
-        tokio::spawn(dht_loop(self.inner.clone(), entry.clone()));
+        for dht in self.inner.dhts() {
+            tokio::spawn(dht_loop(self.inner.clone(), entry.clone(), dht.clone()));
+        }
+        if self.inner.cfg.web_seeds {
+            for url in &meta.web_seeds {
+                let settings = webseed::Settings {
+                    url: url.clone(),
+                    multi_file: meta.multi_file,
+                    allow_local: self.inner.cfg.web_seeds_local,
+                    tls: self.inner.cfg.tracker_tls.clone(),
+                };
+                // two connections a server, so one slow request does not leave the line idle
+                for _ in 0..2 {
+                    tokio::spawn(web_seed_loop(self.inner.clone(), entry.clone(), settings.clone()));
+                }
+            }
+        }
         if !meta.private && self.inner.cfg.peer.pex {
             tokio::spawn(pex_loop(self.inner.clone(), entry.clone()));
         }
@@ -856,8 +983,10 @@ impl Engine {
         if self.inner.torrents.lock().unwrap().contains_key(&m.info_hash) {
             return Err(EngineError::Duplicate);
         }
-        let (info, peers) = discover_metadata(&self.inner, &m).await?;
-        let h = self.add_torrent_with(&magnet::to_torrent(&info, &m.trackers), dir, options).await?;
+        let (got, peers) = discover_metadata(&self.inner, &m).await?;
+        let h = self
+            .add_torrent_with(&magnet::assemble(&got.info, &m.trackers, &m.web_seeds, &got.layers), dir, options)
+            .await?;
         for p in peers {
             h.add_peer(p);
         }
@@ -906,10 +1035,10 @@ impl Engine {
     /// Stop accepting and drop every connection. Torrents stay loaded but idle.
     pub fn shutdown(&self) {
         self.inner.shutdown.send_replace(true);
-        if let Some(d) = &self.inner.dht {
+        for d in self.inner.dhts() {
             d.shutdown();
         }
-        if let Some(u) = &self.inner.utp {
+        for u in [&self.inner.utp, &self.inner.utp6].into_iter().flatten() {
             u.shutdown();
         }
         for e in self.inner.torrents.lock().unwrap().values() {
@@ -1541,9 +1670,48 @@ async fn pex_loop(inner: Arc<Inner>, e: Arc<Entry>) {
     }
 }
 
+/// Downloads from one web seed whenever the torrent is running and wants pieces.
+async fn web_seed_loop(inner: Arc<Inner>, e: Arc<Entry>, settings: webseed::Settings) {
+    let mut stop = e.stop.subscribe();
+    let mut down = inner.shutdown.subscribe();
+    let mut done = e.t.subscribe_done();
+    loop {
+        if e.removed.load(Ordering::SeqCst) || *down.borrow() {
+            return;
+        }
+        if *stop.borrow() || *done.borrow() {
+            // paused, or nothing left to fetch: a changed selection or a resume wakes us
+            tokio::select! {
+                _ = stop.changed() => {}
+                _ = done.changed() => {}
+                _ = down.changed() => {}
+            }
+            continue;
+        }
+        if !wait_ready(&e).await {
+            if e.error.lock().unwrap().is_some() {
+                return;
+            }
+            tokio::select! {
+                _ = stop.changed() => {}
+                _ = down.changed() => {}
+            }
+            continue;
+        }
+        tokio::select! {
+            outcome = webseed::fetch(e.t.clone(), settings.clone()) => {
+                if matches!(outcome, webseed::Outcome::GaveUp(_)) {
+                    return;
+                }
+            }
+            _ = stop.wait_for(|s| *s) => {}
+            _ = down.wait_for(|s| *s) => {}
+        }
+    }
+}
+
 /// Looks the torrent up on the DHT and announces to it, for as long as the torrent is active.
-async fn dht_loop(inner: Arc<Inner>, e: Arc<Entry>) {
-    let Some(dht) = inner.dht.clone() else { return };
+async fn dht_loop(inner: Arc<Inner>, e: Arc<Entry>, dht: Dht) {
     if e.private {
         return;
     }
@@ -1621,7 +1789,7 @@ async fn dht_loop(inner: Arc<Inner>, e: Arc<Entry>) {
 
 /// Gather candidate peers from every source and ask them for the metadata until one delivers.
 /// Returns the verified info dictionary and every peer address seen.
-async fn discover_metadata(inner: &Arc<Inner>, m: &Magnet) -> Result<(Vec<u8>, Vec<SocketAddr>), EngineError> {
+async fn discover_metadata(inner: &Arc<Inner>, m: &Magnet) -> Result<(Fetched, Vec<SocketAddr>), EngineError> {
     let cfg = &inner.cfg;
     let (tx, mut rx) = mpsc::unbounded_channel::<SocketAddr>();
     for p in &m.peers {
@@ -1666,7 +1834,8 @@ async fn discover_metadata(inner: &Arc<Inner>, m: &Magnet) -> Result<(Vec<u8>, V
             }
         });
     }
-    if let Some(dht) = inner.dht.clone() {
+    for dht in inner.dhts() {
+        let dht = dht.clone();
         let (tx, hash, every) = (tx.clone(), m.info_hash, cfg.dht_retry);
         sources.spawn(async move {
             loop {
@@ -1678,14 +1847,14 @@ async fn discover_metadata(inner: &Arc<Inner>, m: &Magnet) -> Result<(Vec<u8>, V
 
     let mut seen: HashSet<SocketAddr> = HashSet::new();
     let mut queue: VecDeque<SocketAddr> = VecDeque::new();
-    let mut fetches: JoinSet<Result<Vec<u8>, crate::ext::MetadataError>> = JoinSet::new();
+    let mut fetches: JoinSet<Result<Fetched, crate::ext::MetadataError>> = JoinSet::new();
     let deadline = tokio::time::sleep(cfg.metadata_timeout);
     tokio::pin!(deadline);
     let mut last_error = String::from("no peers found");
     loop {
         while fetches.len() < cfg.metadata_fetchers.max(1) {
             let Some(addr) = queue.pop_front() else { break };
-            let (hash, id, inner2) = (m.info_hash, inner.peer_id, inner.clone());
+            let (hash, full, id, inner2) = (m.info_hash, m.info_hash_v2, inner.peer_id, inner.clone());
             fetches.spawn(async move {
                 use crate::ext::MetadataError;
                 let policy = inner2.cfg.encryption;
@@ -1698,7 +1867,7 @@ async fn discover_metadata(inner: &Arc<Inner>, m: &Magnet) -> Result<(Vec<u8>, V
                         } else {
                             Secured::plain(io, Vec::new())
                         };
-                        fetch_metadata_from(io, hash, id).await
+                        fetch_torrent_from(io, hash, full, id).await
                     };
                     match timeout(Duration::from_secs(60), fetch).await {
                         Ok(Ok(info)) => return Ok(info),
@@ -1843,8 +2012,8 @@ async fn accept_loop(inner: Arc<Inner>, listener: TcpListener) {
     }
 }
 
-async fn utp_accept_loop(inner: Arc<Inner>) {
-    let Some(utp) = inner.utp.as_ref() else { return };
+async fn utp_accept_loop(inner: Arc<Inner>, v6: bool) {
+    let Some(utp) = (if v6 { &inner.utp6 } else { &inner.utp }) else { return };
     while let Ok((stream, from)) = utp.accept().await {
         let inner = inner.clone();
         tokio::spawn(async move {
@@ -1899,7 +2068,7 @@ async fn connect_peer(inner: &Arc<Inner>, addr: SocketAddr) -> Option<PeerIo> {
         s.set_nodelay(true).ok();
         Some(PeerIo::Tcp(s))
     };
-    let Some(utp) = inner.utp.as_ref().filter(|_| addr.is_ipv4() == inner.utp_is_v4()) else {
+    let Some(utp) = inner.utp_for(addr) else {
         return if inner.cfg.utp == UtpMode::Only { None } else { tcp.await };
     };
     if inner.cfg.utp == UtpMode::Only {
@@ -1997,7 +2166,11 @@ async fn greet_inbound(inner: &Arc<Inner>, mut sock: PeerIo) -> Option<(Secured<
 struct FromAddress(Arc<Inner>, IpAddr);
 impl FromAddress {
     fn take(inner: &Arc<Inner>, ip: IpAddr) -> Option<Self> {
-        let ip = ip.to_canonical();
+        // one IPv6 host usually has a whole /64 to draw addresses from
+        let ip = match ip.to_canonical() {
+            IpAddr::V6(v) if !v.is_loopback() => IpAddr::V6((u128::from(v) & (u128::MAX << 64)).into()),
+            ip => ip,
+        };
         let mut held = inner.inbound.lock().unwrap();
         let n = held.entry(ip).or_insert(0);
         if *n >= inner.cfg.max_inbound_per_ip {

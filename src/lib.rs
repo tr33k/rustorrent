@@ -34,13 +34,14 @@
 //!
 //! | module | what it is |
 //! |---|---|
-//! | [`bencode`], [`metainfo`] | zero-copy decoder/encoder; v1 `.torrent` parsing, info-hash over the raw bytes |
-//! | [`wire`] | handshake and BEP 3/6/10 messages; partial input is `Ok(None)`, not an error |
+//! | [`bencode`], [`metainfo`] | zero-copy decoder/encoder; v1, v2 and hybrid `.torrent` parsing, info-hash over the raw bytes |
+//! | [`wire`] | handshake and BEP 3/6/10/52 messages; partial input is `Ok(None)`, not an error |
 //! | [`picker`] | bitfields; O(1)-update rarest-first picker; endgame bookkeeping |
 //! | [`storage`], [`disk`] | piece/file layout, file and RAM backends, verify-then-write, threaded recheck |
 //! | [`peer`], [`torrent`] | one Tokio task per connection over shared per-torrent state |
 //! | [`choker`], [`limiter`], [`seeding`] | tit-for-tat unchoking with an optimistic slot; token buckets; stop-seeding rules |
 //! | [`tracker`], [`dht`], [`pex`], [`ext`], [`magnet`] | peer discovery and the extension protocol |
+//! | [`webseed`], [`merkle`] | downloading from web servers (BEP 19); the v2 hash trees (BEP 52) |
 //! | [`engine`] | ties it together; the API most programs want |
 //!
 //! `docs/ARCHITECTURE.md` in the repository explains how the pieces cooperate and why they are shaped this way.
@@ -53,6 +54,7 @@ pub mod engine;
 pub mod ext;
 pub mod limiter;
 pub mod magnet;
+pub mod merkle;
 pub mod metainfo;
 pub mod mse;
 mod partfile;
@@ -60,12 +62,14 @@ pub mod peer;
 pub mod pex;
 pub mod picker;
 pub mod seeding;
+mod sha256;
 pub mod stats;
 pub mod storage;
 pub mod torrent;
 pub mod tracker;
 pub mod upnp;
 pub mod utp;
+pub mod webseed;
 pub mod wire;
 
 /// Whether text from a stranger may carry this character to a terminal or a file name: not a control code (which

@@ -14,6 +14,8 @@ rustorrent [OPTIONS] <FILE.torrent | magnet:?...>...
       --peer IP:PORT               also dial this peer (repeatable)
       --ca-cert FILE               trust this CA for https:// trackers (repeatable; adds to system roots)
       --no-dht  --no-pex           switch those off
+      --no-ipv6                    IPv4 only: no IPv6 listener or DHT
+      --no-web-seeds               ignore the web servers a torrent lists
       --no-utp  --utp-only         TCP only / uTP only (default: both; peers that only take UDP still work)
       --list-files                 print a .torrent's numbered files and exit
       --files LIST  --skip LIST    download only these / all but these (e.g. 1,3-5)

@@ -1,5 +1,6 @@
 //! Piece assembly, hash verification and resume-checking on top of a [`Storage`].
-use crate::metainfo::Metainfo;
+use crate::merkle;
+use crate::metainfo::{Metainfo, PieceRoot};
 use crate::picker::Bitfield;
 use crate::storage::{Layout, Storage};
 use sha1::{Digest, Sha1};
@@ -42,7 +43,7 @@ pub enum BlockOutcome {
     Buffered,
     /// We already had this block; ignored.
     Duplicate,
-    /// Last block arrived, SHA-1 matched, piece written to storage.
+    /// Last block arrived, the hash matched, piece written to storage.
     PieceVerified,
     /// Last block arrived but the hash did not match; the piece buffer was dropped.
     PieceFailed,
@@ -69,7 +70,7 @@ struct PieceBuffer {
 
 pub struct Disk<S: Storage> {
     layout: Layout,
-    hashes: Vec<u8>,
+    hashes: Expected,
     storage: S,
     buffers: Mutex<HashMap<u32, PieceBuffer>>,
     /// Recycled piece-sized buffers: avoids a fresh allocation (and its page faults) per piece.
@@ -80,11 +81,36 @@ pub struct Disk<S: Storage> {
 
 const POOL_MAX: usize = 64;
 
+/// What each piece has to hash to.
+enum Expected {
+    /// 20 bytes of SHA-1 a piece.
+    V1(Vec<u8>),
+    /// A SHA-256 merkle root a piece (BEP 52).
+    V2(Vec<PieceRoot>),
+}
+impl Expected {
+    fn len(&self) -> usize {
+        match self {
+            Expected::V1(h) => h.len() / 20,
+            Expected::V2(p) => p.len(),
+        }
+    }
+    fn matches(&self, i: usize, data: &[u8]) -> bool {
+        match self {
+            Expected::V1(h) => Sha1::digest(data).as_slice() == &h[i * 20..i * 20 + 20],
+            Expected::V2(p) => merkle::data_root(data, p[i].leaves as usize) == p[i].root,
+        }
+    }
+}
+
 impl<S: Storage> Disk<S> {
     pub fn new(meta: &Metainfo<'_>, storage: S) -> Self {
         Disk {
             layout: Layout::from_metainfo(meta),
-            hashes: meta.pieces.to_vec(),
+            hashes: match &meta.v2 {
+                Some(v2) => Expected::V2(v2.pieces.clone()),
+                None => Expected::V1(meta.pieces.to_vec()),
+            },
             storage,
             buffers: Mutex::new(HashMap::new()),
             pool: Mutex::new(Vec::new()),
@@ -99,10 +125,7 @@ impl<S: Storage> Disk<S> {
         &self.storage
     }
     pub fn num_pieces(&self) -> usize {
-        self.hashes.len() / 20
-    }
-    fn expected_hash(&self, i: usize) -> &[u8] {
-        &self.hashes[i * 20..i * 20 + 20]
+        self.hashes.len()
     }
 
     /// Phase 1 (cheap, no hashing, no I/O): validate a block and copy it into the piece buffer.
@@ -143,11 +166,11 @@ impl<S: Storage> Disk<S> {
         Ok(Buffered::Complete(CompletedPiece { index: piece, data: done.data }))
     }
 
-    /// Phase 2 (CPU + I/O heavy): verify the SHA-1 and write the whole piece in one pass.
+    /// Phase 2 (CPU + I/O heavy): verify the hash and write the whole piece in one pass.
     /// Safe to run on any thread, outside any lock.
     pub fn finish_piece(&self, piece: CompletedPiece) -> Result<BlockOutcome, DiskError> {
         let pi = piece.index as usize;
-        let ok = Sha1::digest(&piece.data).as_slice() == self.expected_hash(pi);
+        let ok = self.hashes.matches(pi, &piece.data);
         let written = if ok { self.guarded_write(self.layout.piece_offset(pi), &piece.data) } else { Ok(()) };
         let mut pool = self.pool.lock().unwrap();
         if pool.len() < POOL_MAX {
@@ -234,7 +257,7 @@ impl<S: Storage> Disk<S> {
                         for i in (t * per)..((t + 1) * per).min(n) {
                             let len = self.layout.piece_len(i) as usize;
                             if self.storage.read_at(self.layout.piece_offset(i), &mut buf[..len]).is_ok()
-                                && Sha1::digest(&buf[..len]).as_slice() == self.expected_hash(i)
+                                && self.hashes.matches(i, &buf[..len])
                             {
                                 good.push(i);
                             }

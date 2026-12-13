@@ -114,6 +114,8 @@ pub struct Torrent<S: Storage + 'static> {
     pub wasted: AtomicU64,
     /// Raw `info` dictionary, served to peers that ask for it (BEP 9).
     pub info_bytes: Arc<[u8]>,
+    /// The piece layers of a v2 torrent, served to peers that ask for hashes (BEP 52).
+    pub(crate) trees: HashMap<[u8; 32], crate::merkle::Tree>,
     /// This torrent's own speed limits (unlimited by default).
     pub limits: Limits,
     /// Per-peer limits of every connected session, by session id.
@@ -155,6 +157,10 @@ impl<S: Storage + 'static> Torrent<S> {
             uploaded: AtomicU64::new(0),
             wasted: AtomicU64::new(0),
             info_bytes: Arc::from(meta.info_bytes),
+            trees: meta.v2.as_ref().map_or_else(HashMap::new, |v2| {
+                let tree = |l: &[[u8; 32]]| crate::merkle::Tree::new(l.to_vec(), meta.piece_length);
+                v2.layers.iter().map(|(root, layer)| (*root, tree(layer))).collect()
+            }),
             limits: Limits::new(None, None),
             peer_slots: Mutex::new(HashMap::new()),
             peer_default: Mutex::new((None, None)),

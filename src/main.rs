@@ -545,7 +545,7 @@ impl App {
     /// Once a second: histories, diagnoses, JSON records.
     fn sample(&mut self, stats: &[TorrentStats], emit_peers: bool) {
         let listening = self.engine.listen_addr().is_some();
-        let dht_nodes = self.engine.dht().map(|d| d.node_count());
+        let dht_nodes = self.engine.dht().map(|d| d.node_count() + self.engine.dht6().map_or(0, |d| d.node_count()));
         let (eng_down, eng_up) = (self.engine.download_limit(), self.engine.upload_limit());
         for (t, s) in self.tracks.iter_mut().zip(stats) {
             t.down.push(s.download_rate);
@@ -617,7 +617,10 @@ impl App {
                     peak_down: t.peak_down,
                     eta_rate: eta_rate(s.download_rate, t.eta.get()),
                     insights: &t.notes,
-                    dht_nodes: self.engine.dht().map(|d| d.node_count()),
+                    dht_nodes: self
+                        .engine
+                        .dht()
+                        .map(|d| d.node_count() + self.engine.dht6().map_or(0, |d| d.node_count())),
                     index: fi + 1,
                     count: self.tracks.len(),
                     peer_rows: self.peer_rows,
@@ -786,6 +789,8 @@ async fn run(o: Options) -> ExitCode {
         }),
         utp: o.utp,
         encryption: o.encryption,
+        web_seeds: o.web_seeds,
+        ipv6: o.ipv6,
         upnp: o.upnp.then(UpnpConfig::default),
         seed_policy: o.seed_policy(),
         download_limit: o.down_limit,

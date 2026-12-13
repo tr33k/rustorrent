@@ -27,6 +27,8 @@ TRANSFER
                                peers on the internet can connect to us. Off by default
         --no-dht               Do not use the DHT
         --no-pex               Do not exchange peers with other peers
+        --no-ipv6              IPv4 only: no IPv6 listener and no IPv6 DHT (BEP 32)
+        --no-web-seeds         Do not download from the web servers a torrent lists
         --no-utp               TCP only: no uTP (BEP 29). By default both are used and the one that
                                connects first wins, so peers behind NAT that only take UDP still work
         --utp-only             uTP only: no TCP at all, neither listening nor dialing
@@ -242,6 +244,8 @@ pub struct Options {
     pub encryption: rustorrent::mse::Encryption,
     pub upnp: bool,
     pub pex: bool,
+    pub ipv6: bool,
+    pub web_seeds: bool,
     pub seed: bool,
     pub seed_ratio: Option<f64>,
     pub seed_time: Option<Duration>,
@@ -451,6 +455,8 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Command, St
         encryption: rustorrent::mse::Encryption::Allow,
         upnp: false,
         pex: true,
+        ipv6: true,
+        web_seeds: true,
         seed: false,
         seed_ratio: None,
         seed_time: None,
@@ -521,6 +527,8 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Command, St
                 };
             }
             "--no-pex" => o.pex = false,
+            "--no-ipv6" => o.ipv6 = false,
+            "--no-web-seeds" => o.web_seeds = false,
             "--upnp" => o.upnp = true,
             "--seed" => o.seed = true,
             "--seed-ratio" => o.seed_ratio = Some(parse_ratio(&value("--seed-ratio")?)?),

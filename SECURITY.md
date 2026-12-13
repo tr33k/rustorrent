@@ -20,7 +20,8 @@ You should get an acknowledgement; fixes are released with a changelog entry and
 * What one peer or one address can make the engine hold is bounded: request batches, stalled writes and accepted
   connections per address.
 * Text from torrents, trackers, DHT nodes and routers is stripped of terminal control codes and direction overrides.
-* Trackers on this machine or its link are only ever asked to announce.
+* Trackers on this machine or its link are only ever asked to announce, and web seeds there are refused.
+* Web seed data is checked against the torrent's hashes like any peer's.
 * The crate contains no `unsafe` code.
 
 ## What is not
@@ -28,4 +29,4 @@ You should get an acknowledgement; fixes are released with a changelog entry and
 There has been no independent audit and no coverage-guided fuzzing. Peer encryption (MSE/PE) is obfuscation: it
 authenticates nobody and does not hide your address. The DHT does not bind node ids to IPs (BEP 42), so it is exposed
 to the usual Sybil-style attacks, and it has no rate limit. The **Security** section of the README lists the other
-accepted risks. The HTTPS code paths for Linux and macOS have not been run.
+accepted risks.

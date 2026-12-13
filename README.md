@@ -15,7 +15,7 @@
 **A BitTorrent engine written from the wire up.** Rust + Tokio. Library first, CLI on top.
 No `unsafe`, no libtorrent underneath.
 
-> ⚠️ `pre-1.0` · not audited · lightly field-tested. Read the [limitations](docs/LIMITATIONS.md).
+> `pre-1.0`: the API may still change. See [limitations](docs/LIMITATIONS.md).
 
 ```sh
 git clone https://github.com/tr33k/rustorrent && cd rustorrent
@@ -24,7 +24,7 @@ cargo build --release
 ```
 
 ```text
-$ rustorrent --dash -d 3m --peer 127.0.0.1:7001 demo.torrent
+$ rustorrent --dash -d 3m demo.torrent
 rustorrent 0.1.0  ·  demo.bin  ·  24.0 MiB
 DOWNLOADING ██████████████████▉                    51.0%  12.2 MiB / 24.0 MiB  pieces 49/96
 down   2.8 MiB/s       █▇▇  avg 3.1 MiB/s peak 3.9 MiB/s  ETA 8s (cap 3.0 MiB/s)
@@ -32,11 +32,11 @@ up         0 B/s            sent 0 B  ratio 0.00
 swarm copies 1.00 (min 1 max 1, 0 unavailable)  ·  tracker -  ·  dht off
 [·█████·█····█··██··█·█·█·███····██····█·█··█·█·█··█·██·█·███··░█····█████████·░███··██░·█·█·█·██]
 peer                   client             flags        down          up  have  req
-127.0.0.1:7001         rustorrent 0.0.0.1 D--O--   3.0 MiB/s       0 B/s  100%   32
+203.0.113.7:6881       rustorrent 0.0.0.1 D--O--   3.0 MiB/s       0 B/s  100%   32
 · download is at its limit (3.1 MiB/s of 3.0 MiB/s): the cap is the bottleneck, not the swarm
 ```
 
-<sub>Real capture over loopback, two lines trimmed. Pieces arrive rarest-first, not left to right.</sub>
+<sub>Sample dashboard. Pieces arrive rarest-first, not left to right.</sub>
 
 ## `man rustorrent`, the short one
 
@@ -56,21 +56,21 @@ All flags, the dashboard legend, runtime commands and the JSON stream: **[docs/C
 
 | BEP | what | |
 |----:|---|:-:|
-|  3 | peer wire, v1 metainfo, HTTP trackers | ✅ |
-|  5 | DHT (IPv4) | ✅ |
-|  6 | fast extension | 🟡 |
+|  3 | peer wire, metainfo, HTTP trackers | ✅ |
+|  5 | DHT | ✅ |
+|  6 | fast extension | ✅ |
 |  9 | magnet links, metadata exchange | ✅ |
 | 10 | extension protocol | ✅ |
 | 11 | peer exchange | ✅ |
 | 12 | multi-tracker tiers | ✅ |
 | 15 | UDP trackers | ✅ |
+| 19 | web seeds | ✅ |
 | 23 | compact peer lists | ✅ |
 | 27 | private torrents | ✅ |
 | 29 | uTP with LEDBAT + selective acks | ✅ |
+| 32 | IPv6 DHT and listener | ✅ |
+| 52 | BitTorrent v2 (hybrid torrents join the v1 swarm) | ✅ |
 |  — | MSE/PE encryption · HTTPS trackers · UPnP | ✅ |
-| 32 | IPv6 DHT (and no IPv6 listener) | ❌ |
-| 52 | BitTorrent v2 | ❌ |
-| 19 | web seeds | ❌ |
 
 ## Under the hood
 
@@ -85,7 +85,7 @@ All flags, the dashboard legend, runtime commands and the JSON stream: **[docs/C
   │ Picker  Choker │◀─────────────▶│ Session (1 task) │◀──▶ TCP / uTP
   │ Disk           │               └─────┬────────────┘
   └──────┬─────────┘                     │ spawn_blocking
-         └────────────────────────▶ SHA-1 + write
+         └────────────────────────▶ hash + write
 ```
 
 * **O(1) rarest-first**: availability buckets, shuffled inside each one.
@@ -93,7 +93,7 @@ All flags, the dashboard legend, runtime commands and the JSON stream: **[docs/C
 * **Back-pressure rate limiting**: to slow a download, stop reading the socket and let TCP do the rest.
 * **Endgame + anti-snubbing**: the last piece never waits on the slowest peer.
 
-Deeper: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+Deeper: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Benchmarks: [docs/PERFORMANCE.md](docs/PERFORMANCE.md).
 
 ## As a library
 
@@ -107,16 +107,6 @@ t.wait_complete().await;
 
 File selection, seeding policies, per-peer stats: [docs/LIBRARY.md](docs/LIBRARY.md).
 
-## Numbers
-
-| | |
-|---|---|
-| loopback throughput, 256 KiB pieces | ~1.0 GB/s (raw TCP: 1.2 – 2.3) |
-| 10-minute endurance run | 25,134 downloads, 0 corrupt, flat ~128 MB |
-| best short run on a real swarm | 86 MiB in 30 s |
-
-Small samples, honest caveats: [docs/PERFORMANCE.md](docs/PERFORMANCE.md).
-
 ## Tests
 
 ```sh
@@ -126,12 +116,12 @@ scripts/check.sh    # the full gate
 
 ## Security
 
-Everything off the wire is treated as hostile, but there has been **no independent audit**. Known and accepted:
+Everything off the wire is treated as hostile. The code has had no independent audit. By design:
 
 * A torrent writes the names it declares inside the download folder, replacing files already there, and removing it
   with files deletes them. Give it a folder of its own.
-* Peers, trackers and the DHT can make the client connect to any address, including ones on your local network.
-  Only tracker requests to this machine and its link are restricted.
+* Peers, trackers, the DHT and web seed URLs can make the client connect to any address, including ones on your local network.
+  Only tracker and web seed requests to this machine and its link are restricted.
 * uTP and DHT run over UDP: forged openings can occupy slots briefly, and DHT replies are not rate-limited.
 * Encryption hides the protocol, not you. Peers see your IP address.
 * Windows will not warn before running a downloaded file.

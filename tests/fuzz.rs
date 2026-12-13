@@ -1,6 +1,6 @@
 //! Deterministic mutation fuzzing of every public reader of outside data. A failure prints the input.
 //! `RUSTORRENT_FUZZ_ROUNDS` raises the number of inputs per reader.
-use rustorrent::{bencode, ext, magnet, metainfo::Metainfo, pex, tracker, utp, wire};
+use rustorrent::{bencode, ext, magnet, metainfo, metainfo::Metainfo, pex, tracker, utp, wire};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 struct Rng(u64);
@@ -88,8 +88,11 @@ const MULTI: &[u8] = b"d13:announce-listll10:udp://t:80ee4:infod5:filesld6:lengt
 
 #[test]
 fn torrent_files() {
-    fuzz("metainfo", &[SINGLE, MULTI], |b| {
+    let v2: &[u8] = include_bytes!("data/v2.torrent");
+    let hybrid: &[u8] = include_bytes!("data/hybrid.torrent");
+    fuzz("metainfo", &[SINGLE, MULTI, v2, hybrid], |b| {
         let _ = bencode::decode(b);
+        let _ = metainfo::layers_needed(b);
         if let Ok(m) = Metainfo::parse(b) {
             let n = m.num_pieces();
             assert!(n > 0 || m.total_length == 0);
@@ -101,10 +104,25 @@ fn torrent_files() {
 }
 
 #[test]
+fn info_dictionaries_from_peers() {
+    let whole: &[u8] = include_bytes!("data/v2.torrent");
+    let info = &whole[bencode::top_level_span(whole, b"info").unwrap().unwrap()];
+    fuzz("info", &[info], |b| {
+        let _ = metainfo::layers_needed(b);
+    });
+}
+
+#[test]
 fn peer_messages() {
     let mut hs = b"\x13BitTorrent protocol".to_vec();
     hs.extend([7; 48]);
+    let spec = wire::HashSpec { pieces_root: [5; 32], base_layer: 1, index: 0, length: 2, proof_layers: 1 };
+    let mut hashes = Vec::new();
+    wire::Message::HashRequest(spec).encode_into(&mut hashes);
+    wire::Message::Hashes { spec, hashes: &[9; 96] }.encode_into(&mut hashes);
+    wire::Message::HashReject(spec).encode_into(&mut hashes);
     let frames: &[&[u8]] = &[
+        &hashes,
         b"\0\0\0\0",
         b"\0\0\0\x01\x02",
         b"\0\0\0\x05\x04\0\0\0\x01",
@@ -157,7 +175,10 @@ fn tracker_replies_magnets_and_utp_packets() {
     );
     fuzz(
         "magnet",
-        &[b"magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=a%20b&tr=udp://x:80&x.pe=10.0.0.5:6881"],
+        &[
+            b"magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=a%20b&tr=udp://x:80&x.pe=10.0.0.5:6881",
+            b"magnet:?xt=urn:btmh:1220b24727fce1d4e090727407932fdcc0d80ed93752179b3210648a6475626537e7",
+        ],
         |b| {
             let _ = magnet::parse(&String::from_utf8_lossy(b));
         },

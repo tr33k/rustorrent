@@ -117,6 +117,14 @@ pub enum Message<'a> {
         length: u32,
     },
     AllowedFast(u32),
+    // BEP 52: merkle tree hashes
+    HashRequest(HashSpec),
+    Hashes {
+        spec: HashSpec,
+        /// 32 bytes each: the hashes asked for, then the uncle hashes that prove them.
+        hashes: &'a [u8],
+    },
+    HashReject(HashSpec),
     /// BEP 10 extended message
     Extended {
         id: u8,
@@ -126,6 +134,39 @@ pub enum Message<'a> {
         id: u8,
         payload: &'a [u8],
     },
+}
+
+/// Which hashes of which file's tree (BEP 52).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct HashSpec {
+    pub pieces_root: [u8; 32],
+    /// Levels above the 16 KiB blocks at which the hashes start.
+    pub base_layer: u32,
+    pub index: u32,
+    pub length: u32,
+    pub proof_layers: u32,
+}
+
+impl HashSpec {
+    const LEN: usize = 48;
+    fn decode(p: &[u8]) -> Self {
+        HashSpec {
+            pieces_root: p[..32].try_into().unwrap(),
+            base_layer: u32_at(p, 32),
+            index: u32_at(p, 36),
+            length: u32_at(p, 40),
+            proof_layers: u32_at(p, 44),
+        }
+    }
+    fn encode(&self, id: u8, hashes: &[u8], out: &mut Vec<u8>) {
+        out.extend_from_slice(&((1 + Self::LEN + hashes.len()) as u32).to_be_bytes());
+        out.push(id);
+        out.extend_from_slice(&self.pieces_root);
+        for v in [self.base_layer, self.index, self.length, self.proof_layers] {
+            out.extend_from_slice(&v.to_be_bytes());
+        }
+        out.extend_from_slice(hashes);
+    }
 }
 
 #[inline]
@@ -218,6 +259,23 @@ impl<'a> Message<'a> {
                 }
                 Message::Extended { id: p[0], payload: &p[1..] }
             }
+            21 | 23 => {
+                if p.len() != HashSpec::LEN {
+                    return Err(bad());
+                }
+                let spec = HashSpec::decode(p);
+                if id == 21 {
+                    Message::HashRequest(spec)
+                } else {
+                    Message::HashReject(spec)
+                }
+            }
+            22 => {
+                if p.len() < HashSpec::LEN || !(p.len() - HashSpec::LEN).is_multiple_of(32) {
+                    return Err(bad());
+                }
+                Message::Hashes { spec: HashSpec::decode(p), hashes: &p[HashSpec::LEN..] }
+            }
             _ => Message::Unknown { id, payload: p },
         };
         Ok(Some((m, 4 + len)))
@@ -256,6 +314,9 @@ impl<'a> Message<'a> {
                 out.extend_from_slice(block);
             }
             Message::Cancel { index, begin, length } => triple(out, 8, index, begin, length),
+            Message::HashRequest(spec) => spec.encode(21, &[], out),
+            Message::Hashes { spec, hashes } => spec.encode(22, hashes, out),
+            Message::HashReject(spec) => spec.encode(23, &[], out),
             Message::Port(p) => {
                 head(out, 3, 9);
                 out.extend_from_slice(&p.to_be_bytes());
@@ -363,5 +424,38 @@ mod tests {
         bad[3] ^= 1;
         assert_eq!(Handshake::decode(&bad), Err(Error::BadProtocol));
         assert_eq!(Handshake::decode(&[18]), Err(Error::BadProtocol));
+    }
+}
+
+/// The pieces a peer at `ip` may fetch from us while choked (BEP 6, "allowed fast"). Both ends can compute it;
+/// only the address's /24 counts, so changing address within a network earns nothing new.
+pub fn allowed_fast_set(ip: std::net::Ipv4Addr, info_hash: &[u8; 20], pieces: usize, k: usize) -> Vec<u32> {
+    use sha1::{Digest, Sha1};
+    let k = k.min(pieces);
+    let mut x = (u32::from(ip) & 0xffff_ff00).to_be_bytes().to_vec();
+    x.extend_from_slice(info_hash);
+    let mut set = Vec::with_capacity(k);
+    while set.len() < k {
+        x = Sha1::digest(&x).to_vec();
+        for word in x.as_chunks::<4>().0 {
+            let index = (u32::from_be_bytes(*word) as usize % pieces) as u32;
+            if set.len() < k && !set.contains(&index) {
+                set.push(index);
+            }
+        }
+    }
+    set
+}
+
+#[cfg(test)]
+mod allowed_fast_tests {
+    #[test]
+    fn matches_the_vectors_in_bep_6() {
+        let ip = "80.4.4.200".parse().unwrap();
+        let seven = super::allowed_fast_set(ip, &[0xaa; 20], 1313, 7);
+        assert_eq!(seven, [1059, 431, 808, 1217, 287, 376, 1188]);
+        let nine = super::allowed_fast_set(ip, &[0xaa; 20], 1313, 9);
+        assert_eq!(nine, [1059, 431, 808, 1217, 287, 376, 1188, 353, 508]);
+        assert_eq!(super::allowed_fast_set(ip, &[0xaa; 20], 3, 10).len(), 3);
     }
 }

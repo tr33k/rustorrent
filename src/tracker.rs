@@ -228,7 +228,7 @@ fn shown(s: &str, max: usize) -> String {
 }
 
 /// An address on this machine or its own link, where a torrent has no business sending chosen requests.
-fn is_local_service(ip: IpAddr) -> bool {
+pub(crate) fn is_local_service(ip: IpAddr) -> bool {
     match ip.to_canonical() {
         IpAddr::V4(v) => v.is_loopback() || v.is_link_local() || v.is_unspecified(),
         IpAddr::V6(v) => v.is_loopback() || v.is_unspecified() || v.is_unicast_link_local(),
@@ -249,15 +249,15 @@ pub fn percent_encode(bytes: &[u8]) -> String {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-struct HttpUrl {
-    tls: bool,
-    host: String,
-    port: u16,
+pub(crate) struct HttpUrl {
+    pub(crate) tls: bool,
+    pub(crate) host: String,
+    pub(crate) port: u16,
     /// Path plus any query, always starting with `/`.
-    target: String,
+    pub(crate) target: String,
 }
 
-fn parse_http_url(url: &str) -> Result<HttpUrl, TrackerError> {
+pub(crate) fn parse_http_url(url: &str) -> Result<HttpUrl, TrackerError> {
     let bad = || TrackerError::BadUrl(shown(url, 80));
     let (tls, rest) = if let Some(r) = url.get(..7).filter(|p| p.eq_ignore_ascii_case("http://")).map(|_| &url[7..]) {
         (false, r)
@@ -412,7 +412,7 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S, req: &str) -> Re
 }
 
 #[cfg(feature = "https")]
-async fn tls_connect(
+pub(crate) async fn tls_connect(
     host: &str,
     tcp: TcpStream,
     cfg: &TlsConfig,

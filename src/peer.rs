@@ -140,6 +140,11 @@ impl Default for PeerConfig {
 
 /// Upload requests accepted per received batch.
 const MAX_BATCH_REQUESTS: usize = 4096;
+/// Pieces a new peer may fetch from us while choked (BEP 6), and the most of theirs we remember.
+const ALLOWED_FAST: usize = 10;
+const MAX_ALLOWED_FAST: usize = 64;
+/// Hash requests are refused while this much is already waiting to be written (they amplify).
+const MAX_HASH_BACKLOG: usize = 1 << 20;
 const READ_CHUNK: usize = 128 * 1024;
 /// Most bytes of blocks read for one peer before writing them out. Queued requests past it wait their turn, so
 /// a peer that asks for much and takes nothing cannot make us hold it all.
@@ -176,6 +181,13 @@ struct Session<S: Storage + 'static> {
     inflight: HashMap<(u32, u32), Instant>,
     fails: u32,
     fast: bool,
+    /// Pieces we let this peer fetch while choked, and how many such requests it has left.
+    granted: Vec<u32>,
+    granted_left: usize,
+    /// Pieces it lets us fetch while it chokes us.
+    allowed: HashSet<u32>,
+    /// Pieces it refused to send; not asked again until it unchokes us.
+    rejected: HashSet<u32>,
     fin_tx: mpsc::UnboundedSender<Finished>,
     finishing: usize,
     /// Pieces whose last block we delivered and that are being hashed: still pending in the picker.
@@ -451,6 +463,10 @@ where
         inflight: HashMap::new(),
         fails: 0,
         fast: hs.supports_fast(),
+        granted: Vec::new(),
+        granted_left: 0,
+        allowed: HashSet::new(),
+        rejected: HashSet::new(),
         fin_tx,
         finishing: 0,
         verifying: Vec::new(),
@@ -512,7 +528,10 @@ impl<S: Storage + 'static> Session<S> {
         let have = self.t.have_snapshot();
         if have.count_ones() > 0 {
             Message::Bitfield(have.as_bytes()).encode_into(&mut out);
+        } else if self.fast {
+            Message::HaveNone.encode_into(&mut out);
         }
+        self.grant_fast(&have, &mut out);
         self.told = have;
         let mut have_rx = self.t.subscribe_have();
         let mut choke_rx = self.t.choker.subscribe();
@@ -631,6 +650,9 @@ impl<S: Storage + 'static> Session<S> {
                         return Err(PeerError::Timeout("idle peer"));
                     }
                     self.sweep_lost_pieces();
+                    if self.peer_choking && !self.allowed.is_empty() {
+                        self.refill(&mut out);
+                    }
                     if !self.snubbed && !throttled && !self.cfg.snub_timeout.is_zero() && !self.peer_choking && !self.inflight.is_empty() && now.duration_since(self.last_block) > self.cfg.snub_timeout {
                         self.snub(&mut out);
                     }
@@ -750,10 +772,35 @@ impl<S: Storage + 'static> Session<S> {
         match m {
             Message::KeepAlive | Message::Port(_) | Message::Unknown { .. } => {}
             Message::Extended { id, payload } => self.on_extended(id, payload, out),
-            Message::Cancel { .. }
-            | Message::SuggestPiece(_)
-            | Message::AllowedFast(_)
-            | Message::RejectRequest { .. } => {}
+            Message::HashRequest(spec) => {
+                let reply = self
+                    .t
+                    .trees
+                    .get(&spec.pieces_root)
+                    .filter(|_| out.len() < MAX_HASH_BACKLOG)
+                    .and_then(|t| t.answer(spec.base_layer, spec.index, spec.length, spec.proof_layers));
+                match &reply {
+                    Some(hashes) => Message::Hashes { spec, hashes }.encode_into(out),
+                    None => Message::HashReject(spec).encode_into(out),
+                }
+            }
+            // we only ask for hashes while fetching metadata, so none arrive here
+            Message::Hashes { .. } | Message::HashReject(_) => {}
+            // a suggestion is only that: rarest-first picks better than the peer can for us
+            Message::Cancel { .. } | Message::SuggestPiece(_) => {}
+            Message::AllowedFast(i) => {
+                if self.fast && (i as usize) < self.n && self.allowed.len() < MAX_ALLOWED_FAST {
+                    self.allowed.insert(i);
+                    self.update_interest(out);
+                    self.refill(out);
+                }
+            }
+            Message::RejectRequest { index, begin, .. } => {
+                if self.fast && self.inflight.remove(&(index, begin)).is_some() {
+                    self.give_up_piece(index);
+                    self.refill(out);
+                }
+            }
             Message::Bitfield(b) => {
                 if self.got_bitfield {
                     return Err(PeerError::Protocol("second bitfield"));
@@ -800,13 +847,15 @@ impl<S: Storage + 'static> Session<S> {
             }
             Message::Unchoke => {
                 self.peer_choking = false;
+                self.rejected.clear();
                 self.refill(out);
             }
             Message::Request { index, begin, length } => {
                 if length == 0 || length > MAX_READ || index as usize >= self.n {
                     return Err(PeerError::Protocol("invalid request"));
                 }
-                if self.am_choking || !self.t.picker.lock().unwrap().have().get(index as usize) {
+                let early = self.am_choking && self.may_fetch_early(index);
+                if (self.am_choking && !early) || !self.t.picker.lock().unwrap().have().get(index as usize) {
                     // choked or we don't have it: fast-extension peers are told, others are ignored
                     if self.fast {
                         Message::RejectRequest { index, begin, length }.encode_into(out);
@@ -815,6 +864,9 @@ impl<S: Storage + 'static> Session<S> {
                 }
                 if self.reads.len() >= MAX_BATCH_REQUESTS {
                     return Err(PeerError::Protocol("request flood"));
+                }
+                if early {
+                    self.granted_left -= 1;
                 }
                 self.reads.push((index, begin, length)); // served in one batch after this read
             }
@@ -871,7 +923,9 @@ impl<S: Storage + 'static> Session<S> {
         }
         if self.am_choking {
             self.drop_pending_reads(out);
-            return Ok(());
+            if self.reads.is_empty() {
+                return Ok(());
+            }
         }
         let mut bytes = 0;
         let batch = self
@@ -954,12 +1008,66 @@ impl<S: Storage + 'static> Session<S> {
 
     /// Requests we queued but will no longer serve. Fast-extension peers are told so they can re-ask elsewhere.
     fn drop_pending_reads(&mut self, out: &mut Vec<u8>) {
-        for (index, begin, length) in self.reads.drain(..) {
-            if self.fast {
+        let (fast, granted) = (self.fast, &self.granted);
+        self.reads.retain(|&(index, begin, length)| {
+            let keep = granted.contains(&index);
+            if !keep && fast {
                 Message::RejectRequest { index, begin, length }.encode_into(out);
             }
-        }
+            keep
+        });
         self.up_wake = None;
+    }
+
+    /// Tell a peer which pieces it may fetch before we unchoke it, so that it has something to trade.
+    fn grant_fast(&mut self, have: &Bitfield, out: &mut Vec<u8>) {
+        let ip = self.remote.map(|a| a.ip().to_canonical());
+        let Some(std::net::IpAddr::V4(ip)) = ip else { return };
+        // on a small torrent the set would be most of it, and choking would mean nothing
+        if !self.fast || self.n < 4 * ALLOWED_FAST {
+            return;
+        }
+        for index in crate::wire::allowed_fast_set(ip, &self.t.info_hash, self.n, ALLOWED_FAST) {
+            if have.get(index as usize) {
+                self.granted.push(index);
+                Message::AllowedFast(index).encode_into(out);
+            }
+        }
+        // room to fetch each of them twice over, and no more
+        self.granted_left = 2 * self.granted.len() * self.bpp;
+    }
+
+    /// Only a peer that still has next to nothing gets the head start.
+    fn may_fetch_early(&self, index: u32) -> bool {
+        self.fast && self.granted_left > 0 && self.granted.contains(&index) && self.peer_bf.count_ones() < ALLOWED_FAST
+    }
+
+    /// The peer refused a block: hand the whole piece back so that somebody else fetches it.
+    fn give_up_piece(&mut self, index: u32) {
+        self.rejected.insert(index);
+        self.inflight.retain(|&(piece, _), _| piece != index);
+        if let Some(at) = self.cur.iter().position(|p| p.piece == index) {
+            self.cur.remove(at);
+            if self.t.picker.lock().unwrap().release(index as usize) {
+                self.t.disk.discard(index);
+            }
+            self.t.notify_work();
+        }
+    }
+
+    /// The pieces worth asking this peer for, when that is fewer than all it has.
+    fn askable(&self) -> Option<Bitfield> {
+        if !self.peer_choking && self.rejected.is_empty() {
+            return None;
+        }
+        let mut bf = Bitfield::new(self.n);
+        for i in self.peer_bf.iter_ones() {
+            let index = i as u32;
+            if !self.rejected.contains(&index) && (!self.peer_choking || self.allowed.contains(&index)) {
+                bf.set(i);
+            }
+        }
+        Some(bf)
     }
 
     fn set_peer_bitfield(&mut self, bf: Bitfield, out: &mut Vec<u8>) {
@@ -983,9 +1091,14 @@ impl<S: Storage + 'static> Session<S> {
 
     /// Top up the request pipeline from the pieces this peer is working on.
     fn refill(&mut self, out: &mut Vec<u8>) {
-        if self.peer_choking || !self.am_interested {
+        if (self.peer_choking && self.allowed.is_empty()) || !self.am_interested {
             return;
         }
+        // the allowed pieces are scattered; in sequential order, wait to be unchoked instead
+        if self.peer_choking && self.t.picker.lock().unwrap().sequential() {
+            return;
+        }
+        let askable = self.askable();
         // a snubbed peer gets one piece at a time: enough to notice it recovering, too little to hoard
         let (depth, active_cap) = if self.snubbed {
             (self.depth.min(self.bpp), 1)
@@ -1005,7 +1118,8 @@ impl<S: Storage + 'static> Session<S> {
                     let mut picked = None;
                     {
                         let mut picker = self.t.picker.lock().unwrap();
-                        picked = picked.or_else(|| picker.pick(&self.peer_bf));
+                        let bf = askable.as_ref().unwrap_or(&self.peer_bf);
+                        picked = picked.or_else(|| picker.pick(bf));
                         // nothing new to ask for: help with a piece somebody else is fetching
                         if picked.is_none()
                             && self.cfg.endgame
@@ -1014,7 +1128,7 @@ impl<S: Storage + 'static> Session<S> {
                         {
                             let (cur, verifying) = (&self.cur, &self.verifying);
                             picked = picker.endgame_pick(
-                                &self.peer_bf,
+                                bf,
                                 |p| cur.iter().any(|c| c.piece as usize == p) || verifying.contains(&(p as u32)),
                                 self.cfg.endgame_copies,
                             );
@@ -1366,6 +1480,116 @@ mod tests {
         let r = run_peer(t.clone(), mine, true, cfg).await;
         task.abort();
         r
+    }
+
+    /// Like `fake_peer`, but the script speaks the fast extension from a known address.
+    async fn fast_peer<F, Fut>(t: &Arc<Torrent<MemStorage>>, script: F)
+    where
+        F: FnOnce(tokio::io::DuplexStream) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let (mine, mut theirs) = duplex(1 << 20);
+        let info_hash = t.info_hash;
+        let task = tokio::spawn(async move {
+            let mut buf = [0u8; 68];
+            theirs.read_exact(&mut buf).await.unwrap();
+            let mut hs = Handshake::new(info_hash, [0xEE; 20]);
+            hs.reserved[5] = 0;
+            theirs.write_all(&hs.encode()).await.unwrap();
+            script(theirs).await;
+        });
+        let remote = Some("80.4.4.200:1".parse().unwrap());
+        let (t, cfg) = (t.clone(), fast_cfg());
+        let session = tokio::spawn(async move { run_peer_with(t, mine, true, cfg, remote).await });
+        task.await.unwrap();
+        session.abort();
+    }
+
+    /// Read messages until `want` picks one.
+    async fn until<R>(
+        s: &mut tokio::io::DuplexStream,
+        buf: &mut Vec<u8>,
+        mut want: impl FnMut(&Message<'_>) -> Option<R>,
+    ) -> R {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                while let Some((m, used)) = Message::decode(buf).unwrap() {
+                    let found = want(&m);
+                    buf.drain(..used);
+                    if let Some(r) = found {
+                        return r;
+                    }
+                }
+                assert!(s.read_buf(buf).await.unwrap() > 0, "closed");
+            }
+        })
+        .await
+        .expect("the message never came")
+    }
+
+    #[tokio::test]
+    async fn a_new_peer_may_fetch_its_allowed_pieces_while_choked_and_nothing_else() {
+        let data = payload(PIECE * 40);
+        let tb = torrent_bytes(&data);
+        let meta = Metainfo::parse(&tb).unwrap();
+        let s = seeder(&meta, &data, 1);
+        let set = crate::wire::allowed_fast_set("80.4.4.200".parse().unwrap(), &meta.info_hash, 40, ALLOWED_FAST);
+        fast_peer(&s, move |mut st| async move {
+            let mut inb = Vec::new();
+            // it is told the whole set
+            let mut told = Vec::new();
+            let want = set.len();
+            until(&mut st, &mut inb, |m| {
+                if let Message::AllowedFast(i) = m {
+                    told.push(*i);
+                }
+                (told.len() == want).then_some(())
+            })
+            .await;
+            assert_eq!(told, set);
+            let other = (0..40).find(|i| !set.contains(i)).unwrap();
+            let mut m = Vec::new();
+            Message::Request { index: other, begin: 0, length: 16384 }.encode_into(&mut m);
+            Message::Request { index: set[0], begin: 0, length: 16384 }.encode_into(&mut m);
+            st.write_all(&m).await.unwrap();
+            until(&mut st, &mut inb, |m| {
+                matches!(m, Message::RejectRequest { index, .. } if *index == other).then_some(())
+            })
+            .await;
+            until(&mut st, &mut inb, |m| matches!(m, Message::Piece { index, .. } if *index == set[0]).then_some(()))
+                .await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn we_fetch_allowed_pieces_while_choked_and_move_on_when_refused() {
+        let data = payload(PIECE * 6);
+        let tb = torrent_bytes(&data);
+        let meta = Metainfo::parse(&tb).unwrap();
+        let l = leecher(&meta, 2);
+        fast_peer(&l, |mut st| async move {
+            let mut inb = Vec::new();
+            let mut m = Vec::new();
+            Message::HaveAll.encode_into(&mut m);
+            Message::AllowedFast(2).encode_into(&mut m);
+            st.write_all(&m).await.unwrap();
+            // asked for piece 2, and only for it, without ever being unchoked
+            let begin = until(&mut st, &mut inb, |m| match m {
+                Message::Request { index, begin, .. } => {
+                    assert_eq!(*index, 2);
+                    Some(*begin)
+                }
+                _ => None,
+            })
+            .await;
+            let mut m = Vec::new();
+            Message::RejectRequest { index: 2, begin, length: 16384 }.encode_into(&mut m);
+            Message::AllowedFast(4).encode_into(&mut m);
+            st.write_all(&m).await.unwrap();
+            until(&mut st, &mut inb, |m| matches!(m, Message::Request { index: 4, .. }).then_some(())).await;
+        })
+        .await;
     }
 
     #[tokio::test]

@@ -502,8 +502,20 @@ impl Drop for AbortOnDrop {
 
 /// A non-blocking UDP socket with big buffers.
 pub fn bind_udp(addr: SocketAddr, buffer: usize) -> io::Result<UdpSocket> {
+    bind(addr, buffer, false)
+}
+
+/// [`bind_udp`] where an IPv6 address takes IPv6 only, leaving the same port free for an IPv4 socket.
+pub fn bind_udp_one_family(addr: SocketAddr, buffer: usize) -> io::Result<UdpSocket> {
+    bind(addr, buffer, true)
+}
+
+fn bind(addr: SocketAddr, buffer: usize, one_family: bool) -> io::Result<UdpSocket> {
     use socket2::{Domain, Protocol, Socket, Type};
     let s = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
+    if one_family && addr.is_ipv6() {
+        s.set_only_v6(true)?;
+    }
     if buffer > 0 {
         s.set_recv_buffer_size(buffer).ok();
         s.set_send_buffer_size(buffer).ok();

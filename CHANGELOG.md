@@ -5,6 +5,18 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); version
 
 ## [Unreleased]
 
+### Protocol support
+- **BitTorrent v2** (BEP 52): v2-only torrents and `btmh` magnet links, piece layers fetched and served with the hash
+  messages, hybrid torrents (as v1, with padding files kept off the disk). `Metainfo::{v2, info_hash_v2}`,
+  `rustorrent::merkle`. No new dependency. **Breaking:** new fields on `Metainfo`, `FileEntry`, `Magnet`, `FileSpan`
+  and `Layout`, new `wire::Message` variants.
+- **Web seeds** (BEP 19), on by default, from `url-list` and magnet `ws=`. `EngineConfig::{web_seeds, web_seeds_local}`,
+  CLI `--no-web-seeds`. **Breaking:** new fields on `EngineConfig` and `Metainfo`.
+- **IPv6** (BEP 32): a second listener, uTP socket and DHT node. `EngineConfig::ipv6` (on by default),
+  `Engine::{dht6, listen_addr6}`, CLI `--no-ipv6`. Inbound connections are limited per IPv6 /64.
+- **Fast extension** (BEP 6) completed: allowed-fast pieces are granted and used, refused requests are retried
+  elsewhere, and an empty client says `HaveNone`.
+
 ### Security
 Found by an internal review; each has a test in `tests/security.rs`.
 - A peer that requested blocks and never read them made us buffer hundreds of MiB (375 MiB in the test) and kept

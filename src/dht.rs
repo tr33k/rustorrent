@@ -1,13 +1,14 @@
 //! Mainline DHT node (BEP 5): routing table, KRPC server, iterative lookups, announce.
 //!
-//! IPv4 only for now (BEP 32 is not implemented), and node ids are not bound to IP addresses
-//! (BEP 42 is not implemented), so the table can be poisoned by a determined attacker.
+//! A node speaks one address family: the one its socket is bound to. For both (BEP 32), run two nodes, each with its
+//! own routing table. Node ids are not bound to IP addresses (BEP 42 is not implemented), so the table can be
+//! poisoned by a determined attacker.
 use crate::bencode::{self, Value};
 use sha1::{Digest, Sha1};
 use std::collections::HashMap;
 use std::fmt;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -65,7 +66,7 @@ impl From<io::Error> for DhtError {
 
 #[derive(Debug, Clone)]
 pub struct DhtConfig {
-    /// UDP address to bind (IPv4).
+    /// UDP address to bind. An IPv6 address makes this an IPv6 node (BEP 32), which never speaks IPv4.
     pub bind: SocketAddr,
     /// `host:port` entries used to join the network.
     pub bootstrap: Vec<String>,
@@ -135,23 +136,35 @@ fn leading_zeros(d: &NodeId) -> usize {
 fn usable(a: &SocketAddr) -> bool {
     match a.ip() {
         IpAddr::V4(v) => a.port() != 0 && !(v.is_unspecified() || v.is_multicast() || v.is_broadcast()),
-        IpAddr::V6(_) => false,
+        IpAddr::V6(v) => a.port() != 0 && !(v.is_unspecified() || v.is_multicast() || v.to_ipv4_mapped().is_some()),
     }
 }
 
-fn compact_v4(a: &SocketAddr) -> Option<[u8; 6]> {
-    match a {
-        SocketAddr::V4(v) => {
-            let mut b = [0u8; 6];
-            b[..4].copy_from_slice(&v.ip().octets());
-            b[4..].copy_from_slice(&v.port().to_be_bytes());
-            Some(b)
-        }
-        SocketAddr::V6(_) => None,
+/// Bytes of one compact node entry, address and `values` entry in each family.
+const fn compact_len(v6: bool) -> usize {
+    if v6 {
+        18
+    } else {
+        6
     }
 }
-fn from_compact_v4(c: &[u8]) -> SocketAddr {
-    SocketAddr::new(IpAddr::V4(Ipv4Addr::new(c[0], c[1], c[2], c[3])), u16::from_be_bytes([c[4], c[5]]))
+
+fn compact(a: &SocketAddr) -> Vec<u8> {
+    let mut b = match a.ip() {
+        IpAddr::V4(v) => v.octets().to_vec(),
+        IpAddr::V6(v) => v.octets().to_vec(),
+    };
+    b.extend_from_slice(&a.port().to_be_bytes());
+    b
+}
+/// `c` is [`compact_len`] bytes long.
+fn from_compact(c: &[u8]) -> SocketAddr {
+    let (ip, port) = c.split_at(c.len() - 2);
+    let ip = match <[u8; 16]>::try_from(ip) {
+        Ok(v6) => IpAddr::V6(Ipv6Addr::from(v6)),
+        Err(_) => IpAddr::V4(Ipv4Addr::new(ip[0], ip[1], ip[2], ip[3])),
+    };
+    SocketAddr::new(ip, u16::from_be_bytes([port[0], port[1]]))
 }
 
 fn dict<'a>(mut v: Vec<(&'a [u8], Value<'a>)>) -> Value<'a> {
@@ -173,19 +186,20 @@ struct Node {
 /// 160 buckets indexed by common-prefix length with our id (0 = farthest), `K` nodes each.
 struct Table {
     me: NodeId,
+    v6: bool,
     buckets: Vec<Vec<Node>>,
 }
 
 impl Table {
-    fn new(me: NodeId) -> Self {
-        Table { me, buckets: vec![Vec::new(); 160] }
+    fn new(me: NodeId, v6: bool) -> Self {
+        Table { me, v6, buckets: vec![Vec::new(); 160] }
     }
     fn len(&self) -> usize {
         self.buckets.iter().map(Vec::len).sum()
     }
     /// Add or refresh a node. Never evicts a node that is still answering.
     fn insert(&mut self, id: NodeId, addr: SocketAddr) {
-        if id == self.me || !usable(&addr) {
+        if id == self.me || addr.is_ipv6() != self.v6 || !usable(&addr) {
             return;
         }
         let b = leading_zeros(&xor(&self.me, &id)).min(159);
@@ -280,12 +294,13 @@ fn id_of(v: &Value<'_>) -> Option<NodeId> {
     v.get(b"id")?.as_bytes()?.try_into().ok()
 }
 
-fn parse_reply(r: &Value<'_>) -> Result<Reply, DhtError> {
+fn parse_reply(r: &Value<'_>, v6: bool) -> Result<Reply, DhtError> {
     let id = id_of(r).ok_or(DhtError::Protocol("missing or short node id"))?;
     let mut nodes = Vec::new();
-    if let Some(b) = r.get(b"nodes").and_then(Value::as_bytes) {
-        for c in b.as_chunks::<26>().0.iter().take(64) {
-            let a = from_compact_v4(&c[20..]);
+    let key: &[u8] = if v6 { b"nodes6" } else { b"nodes" };
+    if let Some(b) = r.get(key).and_then(Value::as_bytes) {
+        for c in b.chunks_exact(20 + compact_len(v6)).take(64) {
+            let a = from_compact(&c[20..]);
             if usable(&a) {
                 nodes.push((c[..20].try_into().unwrap(), a));
             }
@@ -294,8 +309,8 @@ fn parse_reply(r: &Value<'_>) -> Result<Reply, DhtError> {
     let mut values = Vec::new();
     if let Some(l) = r.get(b"values").and_then(Value::as_list) {
         for v in l.iter().take(400) {
-            if let Some(b) = v.as_bytes().filter(|b| b.len() == 6) {
-                let a = from_compact_v4(b);
+            if let Some(b) = v.as_bytes().filter(|b| b.len() == compact_len(v6)) {
+                let a = from_compact(b);
                 if usable(&a) {
                     values.push(a);
                 }
@@ -324,6 +339,8 @@ struct Inner {
     sock: Arc<UdpSocket>,
     id: NodeId,
     local: SocketAddr,
+    /// The family of `local`: the only one this node speaks.
+    v6: bool,
     table: Mutex<Table>,
     pending: Mutex<HashMap<[u8; 2], Pending>>,
     txn: AtomicU16,
@@ -369,7 +386,8 @@ fn token_for(secret: &[u8; 20], ip: &IpAddr) -> [u8; 8] {
 impl Dht {
     /// Bind the socket and start serving. Bootstrapping runs in the background.
     pub async fn start(cfg: DhtConfig) -> Result<Dht, DhtError> {
-        let sock = UdpSocket::bind(cfg.bind).await?;
+        // `[::]` must not take IPv4 too: that is the other node's port
+        let sock = crate::utp::bind_udp_one_family(cfg.bind, 0)?;
         Dht::spawn(cfg, Arc::new(sock), None)
     }
 
@@ -391,11 +409,13 @@ impl Dht {
     ) -> Result<Dht, DhtError> {
         let local = sock.local_addr()?;
         let id = cfg.node_id.unwrap_or_else(random_20);
+        let v6 = local.is_ipv6();
         let inner = Arc::new(Inner {
             sock,
             id,
             local,
-            table: Mutex::new(Table::new(id)),
+            v6,
+            table: Mutex::new(Table::new(id, v6)),
             pending: Mutex::new(HashMap::new()),
             txn: AtomicU16::new(u16::from_le_bytes([random_20()[0], random_20()[1]])),
             store: Mutex::new(HashMap::new()),
@@ -446,7 +466,7 @@ impl Dht {
         let mut addrs = Vec::new();
         for h in &self.inner.cfg.bootstrap {
             if let Ok(it) = tokio::net::lookup_host(h.as_str()).await {
-                addrs.extend(it.filter(usable));
+                addrs.extend(it.filter(|a| self.inner.speaks(a)));
             }
         }
         let mut set = JoinSet::new();
@@ -523,6 +543,10 @@ impl Dht {
 }
 
 impl Inner {
+    fn speaks(&self, a: &SocketAddr) -> bool {
+        a.is_ipv6() == self.v6 && usable(a)
+    }
+
     fn stored(&self, h: &NodeId) -> Vec<SocketAddr> {
         let now = Instant::now();
         let s = self.store.lock().unwrap();
@@ -537,7 +561,7 @@ impl Inner {
 
     /// Send one query and wait for its reply. Updates the routing table either way.
     async fn request(&self, addr: SocketAddr, q: Query<'_>) -> Result<Reply, DhtError> {
-        if !usable(&addr) {
+        if !self.speaks(&addr) {
             return Err(DhtError::Protocol("unusable address"));
         }
         let (tx, rx) = oneshot::channel();
@@ -727,22 +751,21 @@ impl Inner {
         if their_id == self.id {
             return None;
         }
-        if usable(&from) {
+        if self.speaks(&from) {
             self.table.lock().unwrap().insert(their_id, from);
         }
         let me = &self.id;
         let nodes_for = |target: &NodeId| -> Vec<u8> {
-            let mut b = Vec::with_capacity(K * 26);
+            let mut b = Vec::with_capacity(K * (20 + compact_len(self.v6)));
             for (id, addr) in self.table.lock().unwrap().closest(target, K) {
                 if id != their_id {
-                    if let Some(c) = compact_v4(&addr) {
-                        b.extend_from_slice(&id);
-                        b.extend_from_slice(&c);
-                    }
+                    b.extend_from_slice(&id);
+                    b.extend_from_slice(&compact(&addr));
                 }
             }
             b
         };
+        let nodes_key: &[u8] = if self.v6 { b"nodes6" } else { b"nodes" };
         match q {
             b"ping" => Some(encode_reply(txn, vec![(b"id", Value::Bytes(me))])),
             b"find_node" => {
@@ -751,7 +774,7 @@ impl Inner {
                     return Some(encode_error(txn, 203, "bad target"));
                 };
                 let nodes = nodes_for(target);
-                Some(encode_reply(txn, vec![(b"id", Value::Bytes(me)), (b"nodes", Value::Bytes(&nodes))]))
+                Some(encode_reply(txn, vec![(b"id", Value::Bytes(me)), (nodes_key, Value::Bytes(&nodes))]))
             }
             b"get_peers" => {
                 let Some(hash) =
@@ -761,10 +784,12 @@ impl Inner {
                 };
                 let token = token_for(&self.secrets.lock().unwrap().cur, &from.ip());
                 let nodes = nodes_for(hash);
-                let vals: Vec<[u8; 6]> = self.stored(hash).iter().filter_map(compact_v4).take(50).collect();
+                // fewer of the longer ones, to keep the reply in one datagram
+                let most = if self.v6 { 30 } else { 50 };
+                let vals: Vec<Vec<u8>> = self.stored(hash).iter().take(most).map(compact).collect();
                 let mut fields = vec![
                     (&b"id"[..], Value::Bytes(me)),
-                    (b"nodes", Value::Bytes(&nodes)),
+                    (nodes_key, Value::Bytes(&nodes)),
                     (b"token", Value::Bytes(&token)),
                 ];
                 if !vals.is_empty() {
@@ -788,9 +813,6 @@ impl Inner {
                     a.get(b"port").and_then(Value::as_int).and_then(|p| u16::try_from(p).ok())
                 };
                 let Some(port) = port.filter(|p| *p != 0) else { return Some(encode_error(txn, 203, "bad port")) };
-                if !matches!(from.ip(), IpAddr::V4(_)) {
-                    return Some(encode_error(txn, 203, "ipv4 only"));
-                }
                 let peer = SocketAddr::new(from.ip(), port);
                 let mut s = self.store.lock().unwrap();
                 if !s.contains_key(&hash) && s.len() >= self.cfg.max_stored_hashes {
@@ -842,7 +864,7 @@ impl Inner {
                 drop(p);
                 let result = if y == b"r" {
                     match v.get(b"r") {
-                        Some(r) => parse_reply(r).and_then(|r| {
+                        Some(r) => parse_reply(r, self.v6).and_then(|r| {
                             if r.id == self.id {
                                 Err(DhtError::Protocol("reply claims our own id"))
                             } else {
@@ -984,7 +1006,7 @@ mod tests {
 
     #[test]
     fn table_orders_by_distance_and_caps_buckets() {
-        let mut t = Table::new([0; 20]);
+        let mut t = Table::new([0; 20], false);
         for n in 1..=30u8 {
             t.insert(id(n), addr(n));
         }
@@ -1001,7 +1023,7 @@ mod tests {
 
     #[test]
     fn table_rejects_address_reuse_and_evicts_only_dead_nodes() {
-        let mut t = Table::new([0; 20]);
+        let mut t = Table::new([0; 20], false);
         t.insert(id(200), addr(1));
         t.insert(id(201), addr(1)); // same address, different id
         assert_eq!(t.len(), 1);
@@ -1009,7 +1031,7 @@ mod tests {
         t.insert(id(203), "1.2.3.4:0".parse().unwrap());
         assert_eq!(t.len(), 1);
         // fill a bucket, then a newcomer only gets in once somebody has failed twice
-        let mut t = Table::new([0; 20]);
+        let mut t = Table::new([0; 20], false);
         for n in 128..128 + K as u8 {
             t.insert(id(n), addr(n));
         }
@@ -1063,12 +1085,12 @@ mod tests {
         raw.extend_from_slice(&[0, 0, 0, 0, 0, 80]);
         raw.extend_from_slice(b"e5:token2:hie");
         let v = bencode::decode(&raw).unwrap();
-        let r = parse_reply(&v).unwrap();
+        let r = parse_reply(&v, false).unwrap();
         assert_eq!(r.nodes.len(), 3);
         assert_eq!(r.values, vec!["9.9.9.9:80".parse::<SocketAddr>().unwrap()]);
         assert_eq!(r.token.as_deref(), Some(&b"hi"[..]));
-        assert!(parse_reply(&bencode::decode(b"d2:id3:abce").unwrap()).is_err());
-        assert!(parse_reply(&bencode::decode(b"de").unwrap()).is_err());
+        assert!(parse_reply(&bencode::decode(b"d2:id3:abce").unwrap(), false).is_err());
+        assert!(parse_reply(&bencode::decode(b"de").unwrap(), false).is_err());
     }
 
     #[test]
