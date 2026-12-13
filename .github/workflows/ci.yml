@@ -24,8 +24,12 @@ jobs:
       - name: OpenSSL headers (HTTPS trackers use the system TLS stack)
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libssl-dev pkg-config
-      - run: cargo test
-      - run: cargo test --no-default-features
+      - name: cargo test
+        shell: bash
+        run: bash scripts/ci-test.sh
+      - name: cargo test without https
+        shell: bash
+        run: bash scripts/ci-test.sh --no-default-features
 
   lint:
     runs-on: ubuntu-latest
