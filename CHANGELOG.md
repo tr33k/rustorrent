@@ -51,6 +51,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); version
 - Project files: licences, contributing and security notes, architecture doc, CI workflow, task runner, bench and check scripts.
 
 ### Changed
+- The dashboard is laid out in aligned sections, wraps long messages, and shows the swarm as dots with connected seeders jumping. The peer table is now
+  opt-in (`--peers N`), and only warnings are listed.
 - **Breaking:** new fields on `EngineConfig`, `TlsConfig`, `Metainfo`, `FileEntry`, `Magnet`, `FileSpan` and `Layout`,
   and new `wire::Message` variants.
 - **Breaking:** a completed download now keeps seeding. `--no-seed` restores exiting on completion.

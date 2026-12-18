@@ -355,6 +355,8 @@ pub struct View<'a> {
     pub version: &'a str,
     pub stats: &'a TorrentStats,
     pub peers: &'a [PeerInfo],
+    /// Counts up as the screen is redrawn: what makes the seeders jump.
+    pub frame: u64,
     pub states: &'a [PieceState],
     pub avail: Availability,
     pub down_hist: &'a History,
@@ -378,10 +380,92 @@ fn limit_note(l: Option<u64>) -> String {
     l.map_or(String::new(), |l| format!(" (cap {})", crate::cli::fmt_rate(l)))
 }
 
-/// The full-screen-ish status block, one `String` per line, each at most `width - 1` characters wide
-/// once colour codes are ignored.
+/// `text` broken at spaces into lines of at most `width` characters; a longer word is cut.
+fn wrap(text: &str, width: usize) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for word in text.split_whitespace() {
+        match lines.last_mut() {
+            Some(l) if l.chars().count() + 1 + word.chars().count() <= width => {
+                l.push(' ');
+                l.push_str(word);
+            }
+            _ => lines.push(fit(word, width)),
+        }
+    }
+    lines
+}
+
+/// The flag legend on as few lines as hold it, breaking only between entries.
+fn legend(width: usize) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for entry in FLAG_LEGEND.split("  ") {
+        match lines.last_mut() {
+            Some(l) if l.chars().count() + 2 + entry.chars().count() <= width => {
+                l.push_str("  ");
+                l.push_str(entry);
+            }
+            _ => lines.push(fit(entry, width)),
+        }
+    }
+    lines
+}
+
+/// The swarm as dots: `●` a seeder we are connected to, which hops between the two lines, `○` any other
+/// connected peer, `·` one the tracker knows of and we are not connected to.
+fn swarm(v: &View<'_>, width: usize, st: &Style) -> Vec<String> {
+    let seeders = v.peers.iter().filter(|p| p.progress >= 1.0).count();
+    let known =
+        v.stats.tracker.as_ref().map_or(0, |t| t.seeders.unwrap_or(0) as usize + t.leechers.unwrap_or(0) as usize);
+    // the tracker counts us as well
+    let others = known.saturating_sub(v.peers.len() + 1);
+    let total = v.peers.len() + others;
+    if total == 0 {
+        return Vec::new();
+    }
+    let per_line = width / 2;
+    // two bands at most; what does not fit is counted at the end
+    let shown = total.min(per_line * 2 - 4);
+    let mut out = Vec::new();
+    for start in (0..shown).step_by(per_line) {
+        let (mut air, mut ground) = (String::new(), String::new());
+        for i in start..shown.min(start + per_line) {
+            let (up, dot) = if i < seeders {
+                // every other one is in the air, so that they ripple
+                ((v.frame + i as u64).is_multiple_of(2), st.paint("32", "●"))
+            } else if i < v.peers.len() {
+                (false, "○".to_string())
+            } else {
+                (false, st.dim("·"))
+            };
+            air.push_str(if up { &dot } else { " " });
+            ground.push_str(if up { " " } else { &dot });
+            air.push(' ');
+            ground.push(' ');
+        }
+        out.push(air);
+        out.push(ground);
+    }
+    if total > shown {
+        if let Some(last) = out.last_mut() {
+            last.push_str(&st.dim(&format!("+{}", total - shown)));
+        }
+    }
+    out.push(st.dim(&fit("● seeder  ○ peer  · not connected", width)));
+    out
+}
+
+/// A section heading drawn as a ruled line.
+fn rule(title: &str, width: usize) -> String {
+    let t = if title.is_empty() { String::new() } else { format!("── {title} ") };
+    let pad = width.saturating_sub(t.chars().count());
+    fit(&format!("{t}{}", "─".repeat(pad)), width)
+}
+
+/// The status block, one `String` per line, each at most `width - 1` characters wide once colour codes
+/// are ignored: a title, the progress, a table of figures, then the piece map, the peers and the messages.
 pub fn dashboard(v: &View<'_>, width: usize, st: &Style) -> Vec<String> {
-    let width = width.clamp(40, 400) - 1;
+    // wider than this and the columns drift too far apart to read
+    let width = (width.clamp(40, 400) - 1).min(110);
     let s = v.stats;
     let mut out = Vec::new();
     let more = if v.count > 1 { format!("  [{}/{}]", v.index, v.count) } else { String::new() };
@@ -392,6 +476,7 @@ pub fn dashboard(v: &View<'_>, width: usize, st: &Style) -> Vec<String> {
     };
     let head = format!("rustorrent {}  ·  {}  ·  {size}{more}", v.version, s.name);
     out.push(st.bold(&fit(&head, width)));
+    out.push(st.dim(&rule("", width)));
 
     let (label, code) = match s.state {
         State::Checking => ("CHECKING", "35"),
@@ -402,132 +487,125 @@ pub fn dashboard(v: &View<'_>, width: usize, st: &Style) -> Vec<String> {
         State::Error => ("ERROR", "31"),
     };
     let pct = if s.bytes_total == 0 { 100.0 } else { s.bytes_done as f64 * 100.0 / s.bytes_total as f64 };
-    let barw = (width.saturating_sub(62)).clamp(10, 40);
-    let tail = format!(
-        "{} {pct:5.1}%  {} / {}  pieces {}/{}",
-        spark::bar(s.bytes_done, s.bytes_total, barw),
-        crate::cli::fmt_bytes(s.bytes_done),
-        crate::cli::fmt_bytes(s.bytes_total),
-        s.pieces_have,
-        s.pieces_total
-    );
-    out.push(format!("{} {}", st.paint(code, &cell(label, 11)), fit(&tail, width - 12)));
-
-    let spw = (width.saturating_sub(90)).clamp(8, 40);
-    let top = v.down_hist.max().max(v.up_hist.max());
+    let barw = width.saturating_sub(60).clamp(10, 40);
     let eta = if s.state == State::Downloading {
         format!("  ETA {}", crate::cli::fmt_eta(s.bytes_total.saturating_sub(s.bytes_done), v.eta_rate))
     } else {
         String::new()
     };
-    out.push(fit(
-        &format!(
-            "down {:>11} {}  avg {} peak {}{eta}{}",
+    let tail = format!(
+        "{} {pct:5.1}%  {} of {}{eta}",
+        // the unfilled part is drawn too, so that an almost empty bar can still be seen
+        spark::bar(s.bytes_done, s.bytes_total, barw).replace(' ', "░"),
+        crate::cli::fmt_bytes(s.bytes_done),
+        crate::cli::fmt_bytes(s.bytes_total),
+    );
+    out.push(format!("{} {}", st.paint(code, &cell(label, 11)), fit(&tail, width - 12)));
+    out.push(String::new());
+
+    let row = |name: &str, value: String| fit(&format!("{}{value}", cell(name, 12)), width);
+    let spw = width.saturating_sub(80).clamp(8, 16);
+    let top = v.down_hist.max().max(v.up_hist.max());
+    out.push(row(
+        "Download",
+        format!(
+            "{:>12}  {}  avg {} · peak {}{}",
             crate::cli::fmt_rate(s.download_rate),
             spark::sparkline(v.down_hist.samples(), spw, top),
             crate::cli::fmt_rate(v.avg_down),
             crate::cli::fmt_rate(v.peak_down),
             limit_note(v.limits.0),
         ),
-        width,
     ));
-    out.push(fit(
-        &format!(
-            "up   {:>11} {}  sent {}  ratio {:.2}{}",
+    out.push(row(
+        "Upload",
+        format!(
+            "{:>12}  {}  sent {} · ratio {:.2}{}",
             crate::cli::fmt_rate(s.upload_rate),
             spark::sparkline(v.up_hist.samples(), spw, top),
             crate::cli::fmt_bytes(s.uploaded),
             s.share_ratio,
             limit_note(v.limits.1),
         ),
-        width,
     ));
-
+    let mut pieces = format!("{} of {}", s.pieces_have, s.pieces_total);
+    if s.endgame || s.wasted > 0 {
+        let endgame = if s.endgame { "  ·  endgame" } else { "" };
+        pieces.push_str(&format!("{endgame}  ·  {} fetched twice", crate::cli::fmt_bytes(s.wasted)));
+    }
+    out.push(row("Pieces", pieces));
+    // "nobody has it" only means something while we still need pieces
+    let unavailable =
+        if s.state == State::Downloading { format!(", {} unavailable", v.avail.unavailable) } else { String::new() };
+    out.push(row(
+        "Copies",
+        format!("{:.2} in the swarm (min {}, max {}{unavailable})", v.avail.copies, v.avail.min, v.avail.max),
+    ));
+    out.push(row(
+        "Peers",
+        format!(
+            "{} connected  ·  we unchoke {}  ·  {} snubbed  ·  via PEX {}, DHT {}",
+            s.peers, s.peers_unchoked, s.peers_snubbed, s.peers_from_pex, s.dht_peers
+        ),
+    ));
     let tracker = match &s.tracker {
-        None => "tracker -".to_string(),
-        Some(t) if t.error.is_some() => "tracker FAIL".to_string(),
+        None => "none yet".to_string(),
+        Some(t) if t.error.is_some() => "FAILED".to_string(),
         Some(t) => format!(
-            "tracker ok {}S/{}L",
+            "ok, {} seeders, {} leechers",
             t.seeders.map_or("?".into(), |x| x.to_string()),
             t.leechers.map_or("?".into(), |x| x.to_string())
         ),
     };
-    let dht = v.dht_nodes.map_or("dht off".to_string(), |n| format!("dht {n} nodes"));
-    out.push(fit(
-        &format!(
-            "swarm copies {:.2} (min {} max {}{})  ·  {tracker}  ·  {dht}",
-            v.avail.copies,
-            v.avail.min,
-            v.avail.max,
-            // "nobody has it" only means something while we still need pieces
-            if s.state == State::Downloading {
-                format!(", {} unavailable", v.avail.unavailable)
-            } else {
-                String::new()
-            }
-        ),
-        width,
-    ));
-    out.push(fit(
-        &format!(
-            "peers {} (we unchoke {}, {} snubbed)  ·  found via pex {}, dht {}",
-            s.peers, s.peers_unchoked, s.peers_snubbed, s.peers_from_pex, s.dht_peers
-        ),
-        width,
-    ));
-    if s.endgame || s.wasted > 0 {
-        out.push(fit(
-            &format!(
-                "endgame {}  ·  {} fetched twice",
-                if s.endgame { "ON" } else { "off" },
-                crate::cli::fmt_bytes(s.wasted)
-            ),
-            width,
-        ));
-    }
+    let dht = v.dht_nodes.map_or("off".to_string(), |n| format!("{n} nodes"));
+    out.push(row("Tracker", format!("{tracker}  ·  DHT {dht}")));
+
     if v.map_rows > 0 && !v.states.is_empty() {
-        for row in piece_map(v.states, width.saturating_sub(2).min(120), v.map_rows) {
-            out.push(format!("[{row}]"));
-        }
+        out.push(st.dim(&rule("Piece map", width)));
+        out.extend(piece_map(v.states, width, v.map_rows));
+    }
+    let dots = swarm(v, width, st);
+    if !dots.is_empty() {
+        out.push(st.dim(&rule("Swarm", width)));
+        out.extend(dots);
     }
     if v.peer_rows > 0 && !v.peers.is_empty() {
-        let wide = width >= 86;
+        let shown = v.peers.len().min(v.peer_rows);
+        let title = if shown < v.peers.len() {
+            format!("Peers ({shown} of {} shown)", v.peers.len())
+        } else {
+            "Peers".to_string()
+        };
+        out.push(st.dim(&rule(&title, width)));
+        let wide = width >= 80;
         let client = |c: &str| if wide { format!("{} ", cell(c, 18)) } else { String::new() };
-        let hdr = format!(
-            "{} {}{:<5} {:>11} {:>11} {:>5} {:>4}",
-            cell("peer", 22),
-            client("client"),
-            "flags",
-            "down",
-            "up",
-            "have",
-            "req"
-        );
-        out.push(st.dim(&fit(&hdr, width)));
-        let sorted = sort_peers(v.peers);
-        for p in sorted.iter().take(v.peer_rows) {
-            let addr = p.addr.map_or("?".to_string(), |a| a.to_string());
-            out.push(fit(
-                &format!(
-                    "{} {}{} {:>11} {:>11} {:>4.0}% {:>4}",
-                    cell(&addr, 22),
-                    client(p.client.as_deref().unwrap_or("?")),
-                    peer_flags(p),
-                    crate::cli::fmt_rate(p.download_rate),
-                    crate::cli::fmt_rate(p.upload_rate),
-                    p.progress * 100.0,
-                    p.requests_in_flight
-                ),
-                width,
+        let line = |addr: &str, name: &str, flags: &str, down: &str, up: &str, have: &str, req: &str| {
+            fit(&format!("{} {}{flags:<6} {down:>12} {up:>12} {have:>5} {req:>4}", cell(addr, 22), client(name)), width)
+        };
+        out.push(st.dim(&line("ADDRESS", "CLIENT", "FLAGS", "DOWN", "UP", "HAVE", "REQ")));
+        for p in sort_peers(v.peers).into_iter().take(v.peer_rows) {
+            out.push(line(
+                &p.addr.map_or("?".to_string(), |a| a.to_string()),
+                p.client.as_deref().unwrap_or("?"),
+                &peer_flags(p),
+                &crate::cli::fmt_rate(p.download_rate),
+                &crate::cli::fmt_rate(p.upload_rate),
+                &format!("{:.0}%", p.progress * 100.0),
+                &p.requests_in_flight.to_string(),
             ));
         }
-        if sorted.len() > v.peer_rows {
-            out.push(st.dim(&format!("... and {} more", sorted.len() - v.peer_rows)));
-        }
-        out.push(st.dim(&fit(FLAG_LEGEND, width)));
+        out.extend(legend(width).iter().map(|l| st.dim(l)));
     }
-    for i in v.insights.iter().take(4) {
-        out.push(format!("{} {}", st.level(i.level), fit(&i.text, width.saturating_sub(2))));
+    // only problems: remarks on how things are going would be noise here
+    let problems: Vec<&Insight> = v.insights.iter().filter(|i| matches!(i.level, Level::Warn | Level::Bad)).collect();
+    if !problems.is_empty() {
+        out.push(st.dim(&rule("Messages", width)));
+        for i in problems.into_iter().take(3) {
+            for (n, l) in wrap(&i.text, width.saturating_sub(2)).iter().take(3).enumerate() {
+                let mark = if n == 0 { st.level(i.level) } else { " ".to_string() };
+                out.push(format!("{mark} {l}"));
+            }
+        }
     }
     out
 }
@@ -786,6 +864,7 @@ mod tests {
             version: "0.1.0",
             stats: s,
             peers,
+            frame: 0,
             states,
             avail: Availability { min: 1, max: 3, mean: 2.0, unavailable: 0, copies: 2.5 },
             down_hist: h,
@@ -830,17 +909,17 @@ mod tests {
             "ubuntu \"24.04\".iso",
             "DOWNLOADING",
             "25.0%",
-            "pieces 25/100",
-            "down",
+            "25 of 100",
+            "Download",
             "2.0 KiB/s",
             "peak 4.0 KiB/s",
             "(cap 1.0 MiB/s)",
             "ETA 1s",
-            "copies 2.50",
-            "peers 2 (we unchoke 1, 0 snubbed)",
-            "found via pex 1, dht 1",
-            "tracker ok 9S/3L",
-            "dht 80 nodes",
+            "2.50 in the swarm",
+            "2 connected  ·  we unchoke 1  ·  0 snubbed",
+            "via PEX 1, DHT 1",
+            "ok, 9 seeders, 3 leechers",
+            "DHT 80 nodes",
             "D--O--",
             "7",
             "! something is slow",
@@ -872,7 +951,7 @@ mod tests {
         let colour = dashboard(&v, 100, &Style { color: true });
         assert_eq!(plain.len(), colour.len());
         assert!(colour.iter().any(|l| l.contains("\x1b[32mDOWNLOADING")));
-        assert!(plain.join("\n").contains("... and 6 more"));
+        assert!(plain.join("\n").contains("Peers (3 of 9 shown)"));
         v.peer_rows = 0;
         let none = dashboard(&v, 100, &Style { color: false }).join("\n");
         assert!(!none.contains("10.0.0.1") && !none.contains("flags:"));
@@ -887,6 +966,54 @@ mod tests {
     fn text_of(s: &TorrentStats) -> String {
         let h = History::new(10);
         dashboard(&view(s, &[], &h, &[], &[]), 100, &Style { color: false }).join("\n")
+    }
+
+    #[test]
+    fn the_peer_columns_line_up_under_their_headings() {
+        let s = stats();
+        let h = History::new(10);
+        let mut p = peer();
+        p.we_interested = true;
+        let peers = [p];
+        let lines = dashboard(&view(&s, &peers, &h, &[], &[]), 100, &Style { color: false });
+        let at = lines.iter().position(|l| l.starts_with("ADDRESS")).unwrap();
+        let col = |l: &str, needle: &str| l[..l.find(needle).unwrap()].chars().count();
+        assert_eq!(col(&lines[at], "CLIENT"), col(&lines[at + 1], "qBittorrent"));
+        assert_eq!(col(&lines[at], "FLAGS"), col(&lines[at + 1], "d--O--"));
+        assert_eq!(lines[at].chars().count(), lines[at + 1].chars().count());
+    }
+
+    #[test]
+    fn connected_seeders_jump_and_everyone_else_stays_put() {
+        let s = stats(); // the tracker knows 9 seeders and 3 leechers
+        let h = History::new(10);
+        let mut seeder = peer();
+        seeder.progress = 1.0;
+        let peers = [peer(), seeder];
+        let mut v = view(&s, &peers, &h, &[], &[]);
+        let plain = Style { color: false };
+        let first = swarm(&v, 60, &plain);
+        assert_eq!(first[0].trim_end(), "●", "the seeder starts in the air");
+        assert_eq!(first[1].trim_end(), "  ○ · · · · · · · · ·", "one other peer, nine not connected");
+        v.frame = 1;
+        let next = swarm(&v, 60, &plain);
+        assert_eq!(next[0].trim_end(), "");
+        assert_eq!(next[1].trim_end(), "● ○ · · · · · · · · ·", "and lands");
+        // a crowd is counted rather than drawn
+        let many: Vec<PeerInfo> = (0..200).map(|_| peer()).collect();
+        let v = view(&s, &many, &h, &[], &[]);
+        let lines = swarm(&v, 40, &plain);
+        assert!(lines.iter().all(|l| l.chars().count() <= 45), "{lines:?}");
+        assert!(lines[lines.len() - 2].ends_with("+164"), "{lines:?}");
+    }
+
+    #[test]
+    fn long_messages_are_wrapped_not_cut() {
+        let text = "5488 pieces (96.4%) are held by no connected peer, so this cannot finish until someone else joins";
+        let lines = wrap(text, 30);
+        assert!(lines.iter().all(|l| l.chars().count() <= 30), "{lines:?}");
+        assert_eq!(lines.join(" "), text);
+        assert_eq!(wrap("abcdefgh", 4), ["abc…"]);
     }
 
     #[test]

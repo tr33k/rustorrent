@@ -78,7 +78,7 @@ OUTPUT
         --dash, --plain, --json    Shorthand for --ui
         --no-color             No colours (also honoured: the NO_COLOR environment variable)
         --width <N>            Dashboard width in columns (default: $COLUMNS, else 100)
-        --peers <N>            Peer rows in the dashboard (default 8; 0 hides the table)
+        --peers <N>            Add a table of this many peers to the dashboard (default 0)
         --map-rows <N>         Rows of the piece map (default 2; 0 hides it)
         --no-input             Do not read commands from standard input
     -q, --quiet                Print only errors
@@ -486,7 +486,7 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Command, St
         ui: Ui::Auto,
         no_color: false,
         width: None,
-        peer_rows: 8,
+        peer_rows: 0,
         map_rows: 2,
         no_input: false,
         only_files: Vec::new(),
@@ -958,7 +958,7 @@ mod tests {
         let o = opts("x.torrent");
         assert_eq!(
             (o.ui, o.peer_rows, o.map_rows, o.no_color, o.no_input, o.width),
-            (Ui::Auto, 8, 2, false, false, None)
+            (Ui::Auto, 0, 2, false, false, None)
         );
         assert_eq!(opts("--ui json x").ui, Ui::Json);
         assert_eq!(opts("--ui=plain x").ui, Ui::Plain);

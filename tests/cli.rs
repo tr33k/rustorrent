@@ -683,7 +683,7 @@ fn the_dashboard_can_be_forced_and_draws_the_expected_sections() {
     );
     assert!(o.status.success(), "{}{}", out(&o), err(&o));
     let text = out(&o);
-    for needle in ["rustorrent ", "dash.bin", "SEEDING", "ratio", "swarm copies", "\x1b[K"] {
+    for needle in ["rustorrent ", "dash.bin", "SEEDING", "ratio", "Copies", "in the swarm", "\x1b[K"] {
         assert!(text.contains(needle), "{needle:?} missing from {text:?}");
     }
     assert!(text.contains("\x1b[") && text.contains("A\r"), "frames are redrawn in place");

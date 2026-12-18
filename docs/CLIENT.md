@@ -127,6 +127,9 @@ peer = 10.0.0.5:51413
 
 ### Reading the dashboard
 
+The swarm is drawn as dots: `●` a connected seeder (it jumps), `○` another connected peer, `·` a peer the tracker knows
+of that is not connected. Only warnings are listed under it. `--peers N` adds a peer table.
+
 The peer table's flag column has six positions:
 
 | Flag | Meaning |

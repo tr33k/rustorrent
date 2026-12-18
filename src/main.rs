@@ -308,6 +308,8 @@ struct App {
     map_rows: usize,
     /// Keep running after everything is complete (`--seed`, a rule, or `seed on` typed in).
     keep_seeding: bool,
+    /// How many times the dashboard has been drawn.
+    frame: Cell<u64>,
     pending_adds: usize,
     failed: bool,
     quit: bool,
@@ -623,13 +625,14 @@ impl App {
         let (t, s) = (&self.tracks[fi], &stats[fi]);
         match self.out.ui {
             Ui::Dash => {
-                let peers = if self.peer_rows > 0 { t.h.peers() } else { Vec::new() };
+                let peers = t.h.peers();
                 let states = if self.map_rows > 0 { t.h.piece_states() } else { Vec::new() };
                 let secs = t.added.elapsed().as_secs_f64().max(1.0);
                 let view = display::View {
                     version: env!("CARGO_PKG_VERSION"),
                     stats: s,
                     peers: &peers,
+                    frame: self.frame.replace(self.frame.get() + 1),
                     states: &states,
                     avail: t.h.availability(),
                     down_hist: &t.down,
@@ -864,6 +867,7 @@ async fn run(o: Options) -> ExitCode {
         peer_rows: o.peer_rows,
         map_rows: o.map_rows,
         keep_seeding: o.keeps_seeding(),
+        frame: Cell::new(0),
         opts: o,
         tracks: Vec::new(),
         focus: None,

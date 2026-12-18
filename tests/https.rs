@@ -464,8 +464,10 @@ async fn the_command_line_downloads_through_an_https_tracker_with_ca_cert() {
     let ca = format!("{}/tests/fixtures/ca.pem", env!("CARGO_MANIFEST_DIR"));
     let out = dd.0.join("out");
     let args = |extra: &[&str]| -> Vec<String> {
-        let mut v: Vec<String> =
-            ["--no-listen", "--no-dht", "-o", out.to_str().unwrap()].iter().map(|s| s.to_string()).collect();
+        let mut v: Vec<String> = ["--no-seed", "--no-listen", "--no-dht", "-o", out.to_str().unwrap()]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
         v.extend(extra.iter().map(|s| s.to_string()));
         v.push(tf.to_str().unwrap().to_string());
         v
