@@ -3,6 +3,7 @@
 use rustorrent::dht::DhtConfig;
 use rustorrent::engine::{Engine, EngineConfig, TorrentHandle, UtpMode};
 use rustorrent::metainfo::Metainfo;
+use rustorrent::mse::Encryption;
 use rustorrent::utp::UtpConfig;
 use sha1::{Digest, Sha1};
 use std::path::PathBuf;
@@ -165,6 +166,45 @@ async fn a_magnet_link_fetches_its_metadata_over_utp() {
     done(&l).await;
     assert_eq!(std::fs::read(ld.0.join("blob")).unwrap(), data);
     assert!(l.peers().iter().all(|x| x.utp));
+}
+
+#[tokio::test]
+async fn a_magnet_link_tries_its_only_peer_again() {
+    let data = content(100_000, 4);
+    let torrent = make_torrent("blob", &data);
+    let hash = Metainfo::parse(&torrent).unwrap().info_hash;
+    let sd = Tmp::new("againS");
+    std::fs::write(sd.0.join("blob"), &data).unwrap();
+    let seeder = Engine::start(cfg(UtpMode::Off)).await.unwrap();
+    let s = seeder.add_torrent(&torrent, &sd.0).await.unwrap();
+    done(&s).await;
+    // in front of the seeder, a door that is slammed on the first caller
+    let door = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (at, behind) = (door.local_addr().unwrap(), seeder.listen_addr().unwrap());
+    tokio::spawn(async move {
+        drop(door.accept().await);
+        while let Ok((mut from, _)) = door.accept().await {
+            tokio::spawn(async move {
+                if let Ok(mut to) = tokio::net::TcpStream::connect(behind).await {
+                    let _ = tokio::io::copy_bidirectional(&mut from, &mut to).await;
+                }
+            });
+        }
+    });
+    // without encryption there is one attempt per try, so only a second try can succeed
+    let leecher = Engine::start(EngineConfig {
+        encryption: Encryption::Off,
+        metadata_timeout: Duration::from_secs(20),
+        ..cfg(UtpMode::Off)
+    })
+    .await
+    .unwrap();
+    let ld = Tmp::new("againL");
+    let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+    let uri = format!("magnet:?xt=urn:btih:{hex}&x.pe={at}");
+    let l = leecher.add_magnet(&uri, &ld.0).await.expect("metadata on the second try");
+    done(&l).await;
+    assert_eq!(std::fs::read(ld.0.join("blob")).unwrap(), data);
 }
 
 #[tokio::test]

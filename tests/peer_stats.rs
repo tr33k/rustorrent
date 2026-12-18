@@ -224,7 +224,8 @@ async fn pieces_counts_follow_what_a_partial_peer_has() {
 async fn peer_ids_are_unique_ordered_and_never_reused() {
     let r = rig();
     let (_e, h, _d) = leecher(&r, "ids-l", PeerConfig { pex: false, ..PeerConfig::default() }).await;
-    h.set_download_limit(Some(1024));
+    // the seeders' upload cap keeps this from finishing. A download limit of our own as well would stop us reading
+    // while it is in debt, and so noticing that a seeder has gone.
     let mut seen = Vec::new();
     for round in 0..3 {
         let (s, sh, _sd, a) = seeder(

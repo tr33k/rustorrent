@@ -1987,10 +1987,13 @@ async fn discover_metadata(inner: &Arc<Inner>, m: &Magnet) -> Result<(Fetched, V
 
     let mut seen: HashSet<SocketAddr> = HashSet::new();
     let mut queue: VecDeque<SocketAddr> = VecDeque::new();
-    let mut fetches: JoinSet<Result<Fetched, crate::ext::MetadataError>> = JoinSet::new();
+    let mut fetches: JoinSet<(SocketAddr, Result<Fetched, crate::ext::MetadataError>)> = JoinSet::new();
     let deadline = tokio::time::sleep(cfg.metadata_timeout);
     tokio::pin!(deadline);
     let mut last_error = String::from("no peers found");
+    // a peer that failed is tried again a little later: it may be the only one there is
+    let mut failures: HashMap<SocketAddr, u32> = HashMap::new();
+    let mut retries: JoinSet<SocketAddr> = JoinSet::new();
     loop {
         while fetches.len() < cfg.metadata_fetchers.max(1) {
             let Some(addr) = queue.pop_front() else { break };
@@ -2010,12 +2013,12 @@ async fn discover_metadata(inner: &Arc<Inner>, m: &Magnet) -> Result<(Fetched, V
                         fetch_torrent_from(io, hash, full, id).await
                     };
                     match timeout(Duration::from_secs(60), fetch).await {
-                        Ok(Ok(info)) => return Ok(info),
+                        Ok(Ok(info)) => return (addr, Ok(info)),
                         Ok(Err(err)) => last = err,
                         Err(_) => last = MetadataError::Timeout,
                     }
                 }
-                Err(last)
+                (addr, Err(last))
             });
         }
         tokio::select! {
@@ -2026,15 +2029,31 @@ async fn discover_metadata(inner: &Arc<Inner>, m: &Magnet) -> Result<(Fetched, V
             }
             Some(r) = fetches.join_next(), if !fetches.is_empty() => {
                 match r {
-                    Ok(Ok(info)) => return Ok((info, seen.into_iter().collect())),
-                    Ok(Err(e)) => last_error = e.to_string(),
+                    Ok((_, Ok(info))) => return Ok((info, seen.into_iter().collect())),
+                    Ok((addr, Err(e))) => {
+                        last_error = e.to_string();
+                        let n = failures.entry(addr).or_insert(0);
+                        *n += 1;
+                        if *n < METADATA_TRIES {
+                            let wait = METADATA_RETRY * *n;
+                            retries.spawn(async move {
+                                tokio::time::sleep(wait).await;
+                                addr
+                            });
+                        }
+                    }
                     Err(_) => {}
                 }
             }
+            Some(Ok(addr)) = retries.join_next(), if !retries.is_empty() => queue.push_back(addr),
             _ = &mut deadline => return Err(EngineError::Metadata(format!("timed out; last problem: {last_error}"))),
         }
     }
 }
+
+/// How often one peer is asked for a magnet link's metadata, and how long after a failure (growing each time).
+const METADATA_TRIES: u32 = 4;
+const METADATA_RETRY: Duration = Duration::from_secs(2);
 
 /// The record of [`EngineConfig::fast_resume`] and the files it vouches for.
 fn resume_paths(e: &Entry) -> (PathBuf, Vec<PathBuf>) {

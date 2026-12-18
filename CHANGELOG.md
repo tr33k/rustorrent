@@ -58,6 +58,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); version
 - **Breaking:** a completed download now keeps seeding. `--no-seed` restores exiting on completion.
 
 ### Fixed
+- A magnet link gave up on a peer after one failed connection, and timed out when that was the only peer.
 - With no port specified, the engine could run without uTP when the chosen TCP port was not free for UDP.
 - Startup through the DHT took about 30 seconds to find the first peer.
 - The "no progress" warning counted time before any peer had connected.
