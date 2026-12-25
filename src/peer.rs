@@ -946,6 +946,7 @@ impl<S: Storage + 'static> Session<S> {
                         self.cur.retain(|p| p.piece != index);
                         self.finishing += 1;
                         self.verifying.push(index);
+                        self.t.picker.lock().unwrap().set_checking(index as usize, true);
                         let (t, tx) = (self.t.clone(), self.fin_tx.clone());
                         tokio::task::spawn_blocking(move || {
                             crate::stat!(PIECES_FINISHED);
@@ -956,6 +957,7 @@ impl<S: Storage + 'static> Session<S> {
                                 _ => {
                                     let mut picker = t.picker.lock().unwrap();
                                     mixed = picker.is_mixed(index as usize);
+                                    picker.set_checking(index as usize, false);
                                     if picker.release(index as usize) {
                                         picker.forget_data(index as usize);
                                     }
@@ -1238,22 +1240,24 @@ impl<S: Storage + 'static> Session<S> {
     }
 
     /// A piece whose blocks were all requested and answered, yet which never completed, lost its
-    /// shared buffer (another session's copy failed its hash check and took it). Give it back.
+    /// shared buffer (another session's copy failed its hash check and took it). Give it back. One that is being
+    /// hashed is not lost: it stays until the verdict.
     fn sweep_lost_pieces(&mut self) {
         if self.cur.iter().all(|p| p.next < p.blocks) {
             return;
         }
         let inflight = &self.inflight;
+        let mut picker = self.t.picker.lock().unwrap();
         let lost: Vec<u32> = self
             .cur
             .iter()
             .filter(|p| p.next >= p.blocks && !inflight.iter().any(|k| k.0 == p.piece))
             .map(|p| p.piece)
+            .filter(|&p| !picker.is_checking(p as usize))
             .collect();
         if lost.is_empty() {
             return;
         }
-        let mut picker = self.t.picker.lock().unwrap();
         for &piece in &lost {
             release_piece(&self.t, &mut picker, piece);
         }
