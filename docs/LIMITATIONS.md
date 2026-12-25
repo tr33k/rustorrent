@@ -6,6 +6,7 @@
 
 - The list of torrents is not remembered between runs. Give the same torrents again to resume them.
 - A torrent added from a magnet link fetches its metadata from peers again after a restart.
+- `create` writes v1 torrents only, not v2 or hybrid ones.
 
 ## Protocol and transport
 
@@ -36,6 +37,9 @@
 - **Fast resume** records finished pieces at a clean stop. It relies on file size and modification time, so a change that
   preserves both is not detected. `--no-resume` checks everything.
 - A snubbed peer keeps one probe piece until the request times out.
+- A piece fetched from several peers that fails its hash check is fetched again, but none of them is blamed.
+- On Windows, the first write far into a new large file makes NTFS fill the gap before it with zeros, which can stall
+  the start of a big download.
 - Seeding rules stop torrents; there is no queueing or scheduling.
 - Diagnosis uses fixed thresholds and can miss problems.
 

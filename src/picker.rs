@@ -1,5 +1,6 @@
 //! Bitfields and a rarest-first piece picker.
 use core::fmt;
+use std::collections::{HashMap, VecDeque};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Bitfield {
@@ -170,6 +171,10 @@ pub struct Picker {
     holders: Vec<u8>,
     /// Pieces that are pending, wanted and not yet ours.
     npending: usize,
+    /// Free pieces of which some blocks have arrived, the longest waiting first: picked before anything new.
+    partial: VecDeque<u32>,
+    /// For each piece being fetched or partly here: who has been fetching it, or `None` once more than one has.
+    sources: HashMap<u32, Option<u64>>,
 }
 
 impl Picker {
@@ -202,6 +207,8 @@ impl Picker {
             rng,
             holders: vec![0; num_pieces],
             npending: 0,
+            partial: VecDeque::new(),
+            sources: HashMap::new(),
         }
     }
     /// Per piece: ours, being fetched right now, or still missing.
@@ -383,15 +390,25 @@ impl Picker {
         (self.low..n).find(|&p| usable(p))
     }
 
-    /// Choose a wanted piece `peer` has that we neither have nor already requested (the rarest,
-    /// or the earliest when sequential), and mark it pending.
+    /// Choose a wanted piece `peer` has that we neither have nor already requested and mark it pending: one
+    /// that is partly here if there is one, otherwise the rarest (or the earliest when sequential).
     pub fn pick(&mut self, peer: &Bitfield) -> Option<usize> {
         debug_assert_eq!(peer.len(), self.avail.len());
-        let found = if self.sequential {
+        // finishing what is partly here beats starting anew, unless something more wanted waits
+        let resumable = |&p: &u32| {
+            let p = p as usize;
+            self.is_active(p) && peer.get(p) && (self.nhigh == 0 || self.prio[p] == Priority::High)
+        };
+        let found = if let Some(p) = self.partial.iter().copied().find(resumable) {
+            p as usize
+        } else if self.sequential {
             self.first_in_order(peer)?
         } else {
             self.buckets.iter().flatten().find_map(|b| b.iter().copied().find(|&p| peer.get(p as usize)))? as usize
         };
+        if let Some(at) = self.partial.iter().position(|&p| p as usize == found) {
+            self.partial.remove(at);
+        }
         self.bucket_remove(found);
         self.pending.set(found);
         self.holders[found] = 1;
@@ -450,6 +467,57 @@ impl Picker {
         Some(i)
     }
 
+    /// Remember that a released piece has some of its blocks, so that it is the next to be finished.
+    /// `false` if the piece is no longer wanted: what arrived of it can go.
+    pub fn keep_partial(&mut self, index: usize) -> bool {
+        if index >= self.avail.len() || !self.is_active(index) {
+            return false;
+        }
+        if !self.partial.contains(&(index as u32)) {
+            self.partial.push_back(index as u32);
+        }
+        true
+    }
+    /// Like [`Picker::pick`], but leave the half-received pieces to others if there is anything else: for a
+    /// peer that has gone quiet, which should not sit on a piece that is nearly done.
+    pub fn pick_fresh(&mut self, peer: &Bitfield) -> Option<usize> {
+        if self.partial.is_empty() {
+            return self.pick(peer);
+        }
+        let mut fresh = peer.clone();
+        for &p in &self.partial {
+            fresh.clear(p as usize);
+        }
+        self.pick(&fresh).or_else(|| self.pick(peer))
+    }
+    /// While more than `keep` pieces wait half-received, give up the oldest and return it: its blocks can go.
+    pub fn trim_partial(&mut self, keep: usize) -> Option<usize> {
+        if self.partial.len() <= keep {
+            return None;
+        }
+        let oldest = self.partial.pop_front()?;
+        self.sources.remove(&oldest);
+        Some(oldest as usize)
+    }
+    /// Nothing received of this piece is left.
+    pub fn forget_data(&mut self, index: usize) {
+        if index < self.avail.len() {
+            self.partial.retain(|&p| p as usize != index);
+            self.sources.remove(&(index as u32));
+        }
+    }
+    /// Note that `who` (any number that tells connections apart) is fetching this piece.
+    pub fn mark_source(&mut self, index: usize, who: u64) {
+        let seen = self.sources.entry(index as u32).or_insert(Some(who));
+        if *seen != Some(who) {
+            *seen = None;
+        }
+    }
+    /// Has more than one connection fetched this piece? Then a failed hash cannot be pinned on one.
+    pub fn is_mixed(&self, index: usize) -> bool {
+        self.sources.get(&(index as u32)) == Some(&None)
+    }
+
     /// Give a requested piece back (peer choked us, disconnected, hash failed...). Returns whether
     /// the piece is free again: `false` when another session is still working on it (endgame),
     /// in which case what has been buffered for it must be kept.
@@ -484,6 +552,7 @@ impl Picker {
             self.holders[index] = 0;
             self.have.set(index);
             self.pending.clear(index);
+            self.forget_data(index);
         }
     }
 }
@@ -832,6 +901,55 @@ mod tests {
             assert_eq!(active, need.iter().filter(|&&i| !p.pending.get(i)).count());
             assert_eq!(p.nhigh, p.buckets[0].iter().map(Vec::len).sum::<usize>());
         }
+    }
+
+    #[test]
+    fn a_half_received_piece_is_picked_before_anything_new() {
+        let mut p = Picker::new(16);
+        let all = Bitfield::full(16);
+        p.peer_joined(&all);
+        let (first, second) = (p.pick(&all).unwrap(), p.pick(&all).unwrap());
+        assert!(!p.is_mixed(first));
+        for i in [second, first] {
+            assert!(p.release(i));
+            assert!(p.keep_partial(i));
+        }
+        let fresh = p.pick_fresh(&all).unwrap();
+        assert!(fresh != first && fresh != second, "a quiet peer leaves them alone");
+        assert_eq!(p.pick(&all), Some(second), "the longest waiting first");
+        assert_eq!(p.pick(&all), Some(first));
+        // when there is nothing else, a quiet peer gets one too
+        assert!(p.release(first) && p.keep_partial(first));
+        while p.pick_fresh(&all) != Some(first) {}
+    }
+
+    #[test]
+    fn only_a_piece_that_two_connections_fetched_counts_as_mixed() {
+        let mut p = Picker::new(4);
+        p.mark_source(1, 7);
+        p.mark_source(1, 7);
+        assert!(!p.is_mixed(1), "one connection, however often it comes back to it");
+        p.mark_source(1, 8);
+        p.mark_source(1, 8);
+        assert!(p.is_mixed(1));
+        p.forget_data(1);
+        p.mark_source(1, 8);
+        assert!(!p.is_mixed(1), "with its data gone it starts over");
+    }
+
+    #[test]
+    fn half_received_pieces_are_given_up_oldest_first_and_when_unwanted() {
+        let mut p = Picker::new(8);
+        let all = Bitfield::full(8);
+        p.peer_joined(&all);
+        let got: Vec<usize> = (0..3).map(|_| p.pick(&all).unwrap()).collect();
+        for &i in &got {
+            assert!(p.release(i) && p.keep_partial(i));
+        }
+        assert_eq!(p.trim_partial(2), Some(got[0]));
+        assert_eq!(p.trim_partial(2), None);
+        p.set_priority(got[1], Priority::Skip);
+        assert!(!p.keep_partial(got[1]), "not wanted any more: its blocks can go");
     }
 
     #[test]

@@ -20,7 +20,7 @@ utp (one UDP socket, shared with dht) ─▶ engine   (a UtpStream is an AsyncRe
 |---|---|---|
 | `bencode`, `metainfo` | parsing; info-hash over the raw `info` bytes | networking |
 | `wire` | message framing; `decode` returns `Ok(None)` on partial input | sockets |
-| `picker` | bitfields, piece priorities, rarest-first or in-order picks, pending/holders, endgame picks | peers, I/O |
+| `picker` | bitfields, piece priorities, rarest-first or in-order picks, pending/holders, half-received and endgame picks | peers, I/O |
 | `mse` | protocol encryption: key exchange, RC4 stream, both handshakes | torrents, peers |
 | `upnp` | finding the router and asking it to forward ports (SSDP, SOAP) | torrents, peers |
 | `storage`, `disk` | file layout, block → piece assembly, verify-then-write, recheck, the side file for skipped data (`partfile`) | the network |
@@ -32,10 +32,20 @@ utp (one UDP socket, shared with dht) ─▶ engine   (a UtpStream is an AsyncRe
 | `webseed`, `merkle` | downloading from web servers (BEP 19); v2 hash trees (BEP 52) | peers |
 | `lsd`, `proxy`, `ipfilter` | local peer discovery, SOCKS5, address blocklists | torrents |
 | `resume` | the record that lets a restart skip checking files | the network |
+| `pool` | the addresses one torrent has heard of, and which to dial next | sockets |
+| `create` | making a `.torrent` from files | the network |
 | `engine` | listener, announce loops, dialing, add/remove/pause, stats | wire details |
 
 A module may depend on anything to its left in the first diagram, never to its right. `picker` and
 `disk` in particular can be driven by a test (or by someone else's networking) with no sockets.
+
+## Finding and keeping peers
+
+Trackers (one loop per tier), the DHT, peer exchange, local discovery and `add_peer` only add addresses to the torrent's
+`Pool`. One task per torrent, `dial_loop`, draws from it whenever there is room and reports how each dial or connection
+ended: unreachable and useless peers rest longer every time, useful ones are asked back soon, seeds are set aside while we
+seed, and peers that sent bad data are never dialed again. Every 30 seconds `pool::give_up` picks connections to close:
+other seeds while seeding, and, when the torrent is full with others waiting, the longest idle ones.
 
 ## The session loop (`peer.rs`)
 
@@ -59,8 +69,11 @@ The picker tracks, per pending piece, how many sessions are working on it (`hold
 * `pick()` makes a piece pending with one holder. `endgame_pick()` adds a holder to a piece that is already pending, but
   only when *everything* missing is pending, only up to `endgame_copies`, never one the caller already owns, and
   never one the caller has just finished and is still hashing (`Session::verifying`).
-* `release()` removes one holder. It returns `true` only for the last one, and **only then** may the caller discard the
+* `release()` removes one holder. It returns `true` only for the last one, and **only then** may the caller touch the
   shared buffer. Anyone else leaving must leave the buffered blocks alone: another session is still filling them in.
+* A released piece with some blocks is kept (`keep_partial`, at most 128 MiB of them) and picked before anything new, so
+  only the missing blocks are asked for. `mark_source` records who has fetched each piece: a failed hash counts against
+  a peer only if nobody else contributed.
 * A hash failure takes the shared buffer away from everyone. A session that had requested all of a piece's blocks and has
   nothing in flight for it notices at its next tick (`sweep_lost_pieces`), gives the piece back and wakes the others.
 * Whenever pieces return to the picker (snub, choke, timeout, failed hash) `Torrent::notify_work` wakes sessions that
@@ -94,6 +107,7 @@ and finished background additions.
 | Module | Responsibility |
 |---|---|
 | `cli` | Options, `--config` expansion, `Tuning` (settings applied over `EngineConfig`) |
+| `tools` | `create` and `info`, which run without the engine |
 | `command` | One typed line to a `Cmd`, without side effects |
 | `display` | Dashboard lines, piece map, peer flags, JSON records, UI and colour choice |
 | `insight` | `diagnose(Observation) -> Vec<Insight>` |

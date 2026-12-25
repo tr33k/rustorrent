@@ -15,8 +15,9 @@ use crate::ext::{fetch_torrent_from, Fetched};
 use crate::magnet::{self, Magnet};
 use crate::metainfo::{self, Metainfo};
 use crate::mse::{self, Encryption, Secured};
-use crate::peer::{accept_peer_with, greet, read_handshake, run_greeted, PeerConfig, PeerError};
+use crate::peer::{accept_peer_with, greet, read_handshake, run_greeted, Ended, PeerConfig, PeerError};
 use crate::picker::{PieceState, Priority};
+use crate::pool::{self, End, Pool, Standing};
 use crate::seeding::{SeedPolicy, SeedProgress, StopReason};
 use crate::storage::{FileStorage, Layout};
 use crate::torrent::{flag, generate_peer_id, Limits, Torrent};
@@ -34,10 +35,10 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
-use tokio::sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{mpsc, watch, Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 
@@ -96,6 +97,13 @@ pub enum UtpMode {
 
 /// How long TCP has to connect before a uTP attempt starts alongside it.
 const UTP_HEAD_START: Duration = Duration::from_millis(750);
+/// Peers being dialed at the same time for one torrent.
+const MAX_DIALING: usize = 40;
+/// How often a torrent looks for connections that are not worth their place, and how long one is given first.
+const TURNOVER: Duration = Duration::from_secs(30);
+const PROVE_WITHIN: Duration = Duration::from_secs(60);
+/// Tracker tiers announced to side by side; any more take turns with the last.
+const MAX_TIERS: usize = 16;
 
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
@@ -106,6 +114,7 @@ pub struct EngineConfig {
     /// without IPv6 is not an error.
     pub ipv6: bool,
     pub peer: PeerConfig,
+    /// Connections kept for one torrent. Further addresses wait in line and are dialed as places free up.
     pub max_peers_per_torrent: usize,
     /// Total simultaneous peer connections across all torrents.
     pub max_connections: usize,
@@ -131,6 +140,9 @@ pub struct EngineConfig {
     /// covered.
     pub ip_filter: Option<Arc<crate::ipfilter::IpFilter>>,
     pub connect_timeout: Duration,
+    /// How long before a peer is dialed again: after a connection that did some good, and after the first
+    /// failure (three times as long after the second, up to 180 times).
+    pub peer_retry: Duration,
     /// Port to tell trackers about. Default: the listen port (0 if not listening).
     /// Set it when a router forwards a different external port to you.
     pub announce_port: Option<u16>,
@@ -181,8 +193,8 @@ impl Default for EngineConfig {
             listen: None,
             ipv6: true,
             peer: PeerConfig::default(),
-            max_peers_per_torrent: 50,
-            max_connections: 200,
+            max_peers_per_torrent: 100,
+            max_connections: 500,
             max_inbound_per_ip: 16,
             web_seeds: true,
             web_seeds_local: false,
@@ -193,20 +205,21 @@ impl Default for EngineConfig {
             lsd: None,
             proxy: None,
             connect_timeout: Duration::from_secs(10),
+            peer_retry: Duration::from_secs(10),
             announce_port: None,
             tracker_min_interval: Duration::from_secs(30),
             tracker_retry: Duration::from_secs(30),
             tracker_max_retry: Duration::from_secs(15 * 60),
             tracker_timeout: Duration::from_secs(15),
             tracker_tls: Default::default(),
-            tracker_num_want: 50,
+            tracker_num_want: 200,
             dht: None,
             download_limit: None,
             upload_limit: None,
             dht_interval: Duration::from_secs(15 * 60),
             dht_retry: Duration::from_secs(20),
             metadata_timeout: Duration::from_secs(120),
-            metadata_fetchers: 4,
+            metadata_fetchers: 16,
             seed_policy: SeedPolicy::NONE,
             seed_check_interval: Duration::from_secs(1),
             utp: UtpMode::Auto,
@@ -477,17 +490,19 @@ struct Entry {
     /// Running time since completion, and since the last upload.
     seed_clock: Mutex<(Duration, Duration)>,
     peers: AtomicUsize,
-    /// Addresses currently connecting or connected (de-duplicates dials).
-    active: Mutex<HashSet<SocketAddr>>,
+    /// Every address heard of, and which to dial next.
+    pool: Mutex<Pool>,
+    /// Dials in progress.
+    dialing: AtomicUsize,
+    /// Wakes the dialer: a new address, or a place came free.
+    dial_wake: Notify,
     /// Connected peers that are on uTP rather than TCP (for [`PeerInfo::utp`]).
     utp_peers: Mutex<HashSet<SocketAddr>>,
     /// Connected peers whose traffic is encrypted (for [`PeerInfo::encrypted`]).
     encrypted_peers: Mutex<HashSet<SocketAddr>>,
-    /// Every address the caller asked us to use; re-dialed on resume.
-    known: Mutex<HashSet<SocketAddr>>,
     error: Mutex<Option<String>>,
-    trackers: Mutex<TrackerList>,
-    tracker_status: Mutex<Option<TrackerStatus>>,
+    /// What the tracker of each tier said last.
+    tracker_status: Mutex<Vec<Option<TrackerStatus>>>,
     announces: std::sync::atomic::AtomicU32,
     /// BEP 27: private torrents never use the DHT.
     private: bool,
@@ -537,12 +552,49 @@ impl Entry {
     fn accepting(&self) -> bool {
         !self.paused.load(Ordering::Relaxed) && !self.removed.load(Ordering::Relaxed)
     }
+    /// Note addresses some source told us about, for the dialer.
+    fn offer(&self, addrs: impl IntoIterator<Item = SocketAddr>) {
+        let mut pool = self.pool.lock().unwrap();
+        let mut new = false;
+        for a in addrs {
+            new |= pool.add(a);
+        }
+        drop(pool);
+        if new {
+            self.dial_wake.notify_one();
+        }
+    }
+    /// A dial, or the connection it led to, is over.
+    fn dialed(&self, addr: SocketAddr, end: End) {
+        self.pool.lock().unwrap().report(addr, end, Instant::now());
+        self.dial_wake.notify_one();
+    }
 }
 
-/// Counts a live peer connection and frees its dial slot, however the task ends.
+/// One summary of what the trackers of every tier said last.
+fn tracker_summary(tiers: &[Option<TrackerStatus>]) -> Option<TrackerStatus> {
+    let said = || tiers.iter().flatten();
+    // each status carries the announce count at its time, so the highest is the latest
+    let announces = said().map(|s| s.announces).max()?;
+    let answered = || said().filter(|s| s.url.is_some());
+    let fullest = answered().max_by_key(|s| (s.seeders.unwrap_or(0) + s.leechers.unwrap_or(0), s.peers_returned));
+    Some(match fullest {
+        Some(best) => TrackerStatus {
+            seeders: answered().filter_map(|s| s.seeders).max(),
+            leechers: answered().filter_map(|s| s.leechers).max(),
+            peers_returned: answered().map(|s| s.peers_returned).sum(),
+            announces,
+            ..best.clone()
+        },
+        None => TrackerStatus { announces, ..said().max_by_key(|s| s.announces)?.clone() },
+    })
+}
+
+/// Counts a live peer connection and reports how it went, however the task ends.
 struct Live {
     e: Arc<Entry>,
     addr: Option<SocketAddr>,
+    end: End,
     /// Set when the connection is uTP: where the peer is, for the `utp_peers` list.
     utp: Option<SocketAddr>,
     /// The same, for `encrypted_peers`.
@@ -551,7 +603,7 @@ struct Live {
 impl Live {
     fn new(e: &Arc<Entry>, addr: Option<SocketAddr>) -> Self {
         e.peers.fetch_add(1, Ordering::Relaxed);
-        Live { e: e.clone(), addr, utp: None, encrypted: None }
+        Live { e: e.clone(), addr, end: End::Dropped, utp: None, encrypted: None }
     }
     /// Note that this connection is uTP (if `remote` is known).
     fn with_transport(mut self, io: &Secured<PeerIo>, remote: Option<SocketAddr>) -> Self {
@@ -569,27 +621,41 @@ impl Live {
 impl Drop for Live {
     fn drop(&mut self) {
         self.e.peers.fetch_sub(1, Ordering::Relaxed);
-        if let Some(a) = self.addr {
-            self.e.active.lock().unwrap().remove(&a);
-        }
         if let Some(a) = self.utp {
             self.e.utp_peers.lock().unwrap().remove(&a);
         }
         if let Some(a) = self.encrypted {
             self.e.encrypted_peers.lock().unwrap().remove(&a);
         }
+        match self.addr {
+            Some(a) => self.e.dialed(a, self.end),
+            None => self.e.dial_wake.notify_one(),
+        }
     }
 }
-/// Frees a dial slot if we never got as far as a live connection.
+/// A dial in progress: counted while it lasts, and reported to the pool if it gets no further.
 struct DialSlot {
-    /// `None` once a [`Live`] has taken the slot over.
+    /// `None` once a [`Live`] has taken over.
     e: Option<Arc<Entry>>,
     addr: SocketAddr,
+    end: End,
+}
+impl DialSlot {
+    fn new(e: &Arc<Entry>, addr: SocketAddr) -> Self {
+        e.dialing.fetch_add(1, Ordering::Relaxed);
+        DialSlot { e: Some(e.clone()), addr, end: End::Dropped }
+    }
+    fn hand_over(&mut self) {
+        if let Some(e) = self.e.take() {
+            e.dialing.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
 }
 impl Drop for DialSlot {
     fn drop(&mut self) {
         if let Some(e) = &self.e {
-            e.active.lock().unwrap().remove(&self.addr);
+            e.dialing.fetch_sub(1, Ordering::Relaxed);
+            e.dialed(self.addr, self.end);
         }
     }
 }
@@ -757,7 +823,6 @@ pub struct Engine {
 #[derive(Clone)]
 pub struct TorrentHandle {
     entry: Arc<Entry>,
-    inner: Arc<Inner>,
 }
 
 impl fmt::Debug for TorrentHandle {
@@ -956,6 +1021,13 @@ impl Engine {
         t.set_global_limits(self.inner.global.clone());
         t.picker.lock().unwrap().set_sequential(options.sequential);
         t.set_piece_priorities(&pieces);
+        let tiers = TrackerList::new(
+            meta.announce.as_deref(),
+            &meta.announce_list,
+            u64::from_le_bytes(self.inner.peer_id[8..16].try_into().unwrap()) ^ u64::from(hash[0]),
+        )
+        // BEP 27: a private torrent talks to one tracker at a time, and moves on only when that one fails
+        .split(if meta.private { 1 } else { MAX_TIERS });
         let entry = Arc::new(Entry {
             t,
             priorities: Mutex::new(priorities),
@@ -971,17 +1043,13 @@ impl Engine {
             stopped: Mutex::new(None),
             seed_clock: Mutex::new((Duration::ZERO, Duration::ZERO)),
             peers: AtomicUsize::new(0),
-            active: Mutex::new(HashSet::new()),
+            pool: Mutex::new(Pool::new(self.inner.cfg.peer_retry)),
+            dialing: AtomicUsize::new(0),
+            dial_wake: Notify::new(),
             utp_peers: Mutex::new(HashSet::new()),
             encrypted_peers: Mutex::new(HashSet::new()),
-            known: Mutex::new(HashSet::new()),
             error: Mutex::new(None),
-            trackers: Mutex::new(TrackerList::new(
-                meta.announce.as_deref(),
-                &meta.announce_list,
-                u64::from_le_bytes(self.inner.peer_id[8..16].try_into().unwrap()) ^ u64::from(hash[0]),
-            )),
-            tracker_status: Mutex::new(None),
+            tracker_status: Mutex::new(vec![None; tiers.len()]),
             announces: std::sync::atomic::AtomicU32::new(0),
             private: meta.private,
             dht_peers: AtomicUsize::new(0),
@@ -1001,13 +1069,16 @@ impl Engine {
             map.insert(hash, entry.clone());
         }
         tokio::spawn(initialise(entry.clone(), self.inner.cfg.recheck_threads, self.inner.cfg.fast_resume));
-        self.inner.tracker_loops.send_modify(|n| *n += 1);
-        let guard = TrackerLoopGuard(self.inner.clone());
-        let (inner, e) = (self.inner.clone(), entry.clone());
-        tokio::spawn(async move {
-            let _guard = guard;
-            tracker_loop(inner, e).await;
-        });
+        for (tier, list) in tiers.into_iter().enumerate() {
+            self.inner.tracker_loops.send_modify(|n| *n += 1);
+            let guard = TrackerLoopGuard(self.inner.clone());
+            let (inner, e) = (self.inner.clone(), entry.clone());
+            tokio::spawn(async move {
+                let _guard = guard;
+                tracker_loop(inner, e, tier, list).await;
+            });
+        }
+        tokio::spawn(dial_loop(self.inner.clone(), entry.clone()));
         tokio::spawn(seed_loop(self.inner.clone(), entry.clone()));
         self.inner.lsd_kick.notify_one();
         for dht in self.inner.dhts() {
@@ -1030,7 +1101,7 @@ impl Engine {
         if !meta.private && self.inner.cfg.peer.pex {
             tokio::spawn(pex_loop(self.inner.clone(), entry.clone()));
         }
-        Ok(TorrentHandle { entry, inner: self.inner.clone() })
+        Ok(TorrentHandle { entry })
     }
 
     /// Add a torrent from a magnet link. Finds peers (the link's `tr`/`x.pe` entries and the DHT),
@@ -1056,9 +1127,7 @@ impl Engine {
         let h = self
             .add_torrent_with(&magnet::assemble(&got.info, &m.trackers, &m.web_seeds, &got.layers), dir, options)
             .await?;
-        for p in peers {
-            h.add_peer(p);
-        }
+        h.entry.offer(peers);
         Ok(h)
     }
 
@@ -1076,11 +1145,11 @@ impl Engine {
 
     pub fn get(&self, info_hash: &[u8; 20]) -> Option<TorrentHandle> {
         let e = self.inner.torrents.lock().unwrap().get(info_hash)?.clone();
-        Some(TorrentHandle { entry: e, inner: self.inner.clone() })
+        Some(TorrentHandle { entry: e })
     }
     pub fn torrents(&self) -> Vec<TorrentHandle> {
         let v: Vec<_> = self.inner.torrents.lock().unwrap().values().cloned().collect();
-        v.into_iter().map(|entry| TorrentHandle { entry, inner: self.inner.clone() }).collect()
+        v.into_iter().map(|entry| TorrentHandle { entry }).collect()
     }
 
     /// Stop a torrent and forget it. With `delete_files`, also delete exactly the files that
@@ -1158,7 +1227,7 @@ impl TorrentHandle {
             uploaded: e.t.uploaded.load(Ordering::Relaxed),
             peers: e.peers.load(Ordering::Relaxed),
             error: e.error.lock().unwrap().clone(),
-            tracker: e.tracker_status.lock().unwrap().clone(),
+            tracker: tracker_summary(&e.tracker_status.lock().unwrap()),
             dht_peers: e.dht_peers.load(Ordering::Relaxed),
             peers_unchoked: e.t.choker.unchoked_count(),
             peers_snubbed: e.t.choker.snubbed_count(),
@@ -1226,6 +1295,8 @@ impl TorrentHandle {
         }
         current.copy_from_slice(priorities);
         e.t.set_piece_priorities(&piece_priorities(layout, priorities));
+        // with more wanted there may be seeds to go back to
+        e.dial_wake.notify_one();
         Ok(())
     }
 
@@ -1255,10 +1326,11 @@ impl TorrentHandle {
         let _ = rx.wait_for(|d| *d).await;
     }
 
-    /// Dial a peer (no-op if paused, already connected/dialing, or at the peer limit).
+    /// Dial a peer. It goes ahead of addresses found some other way; while the torrent is paused or full it
+    /// waits its turn. No-op if already connected or being dialed.
     pub fn add_peer(&self, addr: SocketAddr) {
-        self.entry.known.lock().unwrap().insert(addr);
-        dial(&self.inner, &self.entry, addr);
+        self.entry.pool.lock().unwrap().add_now(addr);
+        self.entry.dial_wake.notify_one();
     }
 
     /// Cap on every single peer of this torrent, now and for peers that connect later (on top of the
@@ -1371,7 +1443,7 @@ impl TorrentHandle {
         self.entry.paused.store(true, Ordering::SeqCst);
         self.entry.stop.send_replace(true);
     }
-    /// Resume and re-dial every address previously given to `add_peer`.
+    /// Resume, and dial every known address again, whatever happened to it before.
     ///
     /// A torrent the seeding policy stopped starts a fresh seeding period; if the policy still holds (the
     /// ratio is already reached, say) it stops again at the next check, so change the policy first.
@@ -1380,10 +1452,8 @@ impl TorrentHandle {
         *self.entry.seed_clock.lock().unwrap() = (Duration::ZERO, Duration::ZERO);
         self.entry.paused.store(false, Ordering::SeqCst);
         self.entry.stop.send_replace(false);
-        let addrs: Vec<_> = self.entry.known.lock().unwrap().iter().copied().collect();
-        for a in addrs {
-            dial(&self.inner, &self.entry, a);
-        }
+        self.entry.pool.lock().unwrap().forgive();
+        self.entry.dial_wake.notify_one();
     }
 }
 
@@ -1474,12 +1544,50 @@ async fn seed_loop(inner: Arc<Inner>, e: Arc<Entry>) {
     }
 }
 
-/// Announces for one torrent for as long as it is active: `started`, then on the tracker's
-/// interval, `completed` once the download finishes, and `stopped` when paused/removed/shut down.
-async fn tracker_loop(inner: Arc<Inner>, e: Arc<Entry>) {
-    if e.trackers.lock().unwrap().is_empty() {
-        return;
+/// One announce to a tier: records how it went, offers the dialer the peers it returned and says when the next
+/// one is due (`None` = it failed).
+async fn announce_once(
+    inner: &Inner,
+    e: &Entry,
+    tier: usize,
+    list: &mut TrackerList,
+    p: &AnnounceParams,
+) -> Option<Duration> {
+    let res = list.announce_with(p, inner.cfg.tracker_timeout, &inner.cfg.tracker_tls).await;
+    let announces = e.announces.fetch_add(1, Ordering::Relaxed) + 1;
+    match res {
+        Ok((url, r)) => {
+            e.tracker_status.lock().unwrap()[tier] = Some(TrackerStatus {
+                url: Some(url),
+                error: r.warning.clone(),
+                seeders: r.seeders,
+                leechers: r.leechers,
+                peers_returned: r.peers.len(),
+                announces,
+            });
+            if p.event != Event::Stopped {
+                e.offer(r.peers);
+            }
+            let floor = inner.cfg.tracker_min_interval;
+            Some(Duration::from_secs(u64::from(r.min_interval.unwrap_or(0).max(r.interval))).max(floor))
+        }
+        Err(err) => {
+            e.tracker_status.lock().unwrap()[tier] = Some(TrackerStatus {
+                url: None,
+                error: Some(err.to_string()),
+                seeders: None,
+                leechers: None,
+                peers_returned: 0,
+                announces,
+            });
+            None
+        }
     }
+}
+
+/// Announces for one torrent to one tier of its trackers for as long as it is active: `started`, then on the
+/// tracker's interval, `completed` once the download finishes, and `stopped` when paused/removed/shut down.
+async fn tracker_loop(inner: Arc<Inner>, e: Arc<Entry>, tier: usize, mut list: TrackerList) {
     let cfg = inner.cfg.clone();
     let port = cfg.announce_port.unwrap_or_else(|| inner.local_addr.map_or(0, |a| a.port()));
     let key = u32::from_le_bytes(inner.peer_id[16..20].try_into().unwrap()) ^ u32::from(e.t.info_hash[1]);
@@ -1497,50 +1605,6 @@ async fn tracker_loop(inner: Arc<Inner>, e: Arc<Entry>) {
         event,
         num_want: cfg.tracker_num_want,
         key,
-    };
-    // One announce; records status, feeds peers to the dialer. Returns the delay before the next one.
-    let run = |event: Event| {
-        let (e, inner) = (e.clone(), inner.clone());
-        let p = params(event);
-        async move {
-            let mut list = e.trackers.lock().unwrap().clone();
-            let res = list.announce_with(&p, inner.cfg.tracker_timeout, &inner.cfg.tracker_tls).await;
-            *e.trackers.lock().unwrap() = list; // keep the promotion of whichever tracker worked
-            let n = e.announces.fetch_add(1, Ordering::Relaxed) + 1;
-            match res {
-                Ok((url, r)) => {
-                    *e.tracker_status.lock().unwrap() = Some(TrackerStatus {
-                        url: Some(url),
-                        error: r.warning.clone(),
-                        seeders: r.seeders,
-                        leechers: r.leechers,
-                        peers_returned: r.peers.len(),
-                        announces: n,
-                    });
-                    if event != Event::Stopped {
-                        for a in r.peers.into_iter().take(200) {
-                            if e.known.lock().unwrap().len() < 2000 {
-                                e.known.lock().unwrap().insert(a);
-                            }
-                            dial(&inner, &e, a);
-                        }
-                    }
-                    let floor = inner.cfg.tracker_min_interval;
-                    Some(Duration::from_secs(u64::from(r.min_interval.unwrap_or(0).max(r.interval))).max(floor))
-                }
-                Err(err) => {
-                    *e.tracker_status.lock().unwrap() = Some(TrackerStatus {
-                        url: None,
-                        error: Some(err.to_string()),
-                        seeders: None,
-                        leechers: None,
-                        peers_returned: 0,
-                        announces: n,
-                    });
-                    None
-                }
-            }
-        }
     };
 
     loop {
@@ -1568,7 +1632,8 @@ async fn tracker_loop(inner: Arc<Inner>, e: Arc<Entry>) {
         let mut failures = 0u32;
         let mut announced_ok = false;
         loop {
-            let wait = match run(event).await {
+            let p = params(event);
+            let wait = match announce_once(&inner, &e, tier, &mut list, &p).await {
                 Some(next) => {
                     failures = 0;
                     announced_ok = true;
@@ -1603,7 +1668,8 @@ async fn tracker_loop(inner: Arc<Inner>, e: Arc<Entry>) {
             if e.removed.load(Ordering::SeqCst) || *down.borrow() || *stop.borrow() {
                 if announced_ok {
                     // best effort, short: tell the tracker we are leaving
-                    let _ = tokio::time::timeout(Duration::from_secs(3), run(Event::Stopped)).await;
+                    let p = params(Event::Stopped);
+                    let _ = timeout(Duration::from_secs(3), announce_once(&inner, &e, tier, &mut list, &p)).await;
                 }
                 break;
             }
@@ -1732,10 +1798,7 @@ async fn pex_loop(inner: Arc<Inner>, e: Arc<Entry>) {
                 if !e.accepting() || e.t.pex.contains_addr(&a) {
                     continue;
                 }
-                if e.known.lock().unwrap().len() < 2000 {
-                    e.known.lock().unwrap().insert(a);
-                }
-                dial(&inner, &e, a);
+                e.offer([a]);
             }
             _ = stop.changed() => {
                 if e.removed.load(Ordering::SeqCst) { return; }
@@ -1795,8 +1858,9 @@ async fn lsd_loop(inner: Arc<Inner>, cfg: crate::lsd::LsdConfig, sock: tokio::ne
                 for hash in a.hashes {
                     let found = inner.torrents.lock().unwrap().get(&hash).cloned();
                     let Some(e) = found.filter(|e| !e.private && e.accepting()) else { continue };
-                    e.known.lock().unwrap().insert(peer);
-                    dial(&inner, &e, peer);
+                    // a neighbour is the best peer there is
+                    e.pool.lock().unwrap().add_now(peer);
+                    e.dial_wake.notify_one();
                     // a newcomer should hear of us now, not at our next round
                     let now = tokio::time::Instant::now();
                     answered.retain(|_, t| now.duration_since(*t) < Duration::from_secs(60));
@@ -1889,19 +1953,10 @@ async fn dht_loop(inner: Arc<Inner>, e: Arc<Entry>, dht: Dht) {
                     }
                 };
                 tokio::pin!(run);
-                let mut dialed = 0;
                 loop {
                     tokio::select! {
                         biased;
-                        Some(a) = rx.recv() => {
-                            if dialed < 200 {
-                                dialed += 1;
-                                if e.known.lock().unwrap().len() < 2000 {
-                                    e.known.lock().unwrap().insert(a);
-                                }
-                                dial(&inner, &e, a);
-                            }
-                        }
+                        Some(a) = rx.recv() => e.offer([a]),
                         r = &mut run => break r,
                     }
                 }
@@ -1937,13 +1992,10 @@ async fn discover_metadata(inner: &Arc<Inner>, m: &Magnet) -> Result<(Fetched, V
     }
     // dropping the set (on any return path) aborts the discovery tasks
     let mut sources: JoinSet<()> = JoinSet::new();
-    if !m.trackers.is_empty() {
+    // every tracker at once: the first one listed may be the slowest
+    for url in m.trackers.iter().take(MAX_TIERS) {
         let (tx, hash, peer_id) = (tx.clone(), m.info_hash, inner.peer_id);
-        let list = crate::tracker::TrackerList::new(
-            None,
-            &m.trackers.iter().map(|t| vec![t.clone()]).collect::<Vec<_>>(),
-            u64::from(hash[0]),
-        );
+        let list = TrackerList::new(None, &[vec![url.clone()]], u64::from(hash[0]));
         let tls = cfg.tracker_tls.clone();
         let (port, timeout, every, want) = (
             cfg.announce_port.unwrap_or_else(|| inner.local_addr.map_or(0, |a| a.port())),
@@ -2128,58 +2180,144 @@ fn configure(sock: &TcpSocket, cfg: &EngineConfig) {
     }
 }
 
-fn dial(inner: &Arc<Inner>, e: &Arc<Entry>, addr: SocketAddr) {
-    if !e.accepting() || *inner.shutdown.borrow() || inner.blocked(addr.ip()) {
-        return;
-    }
-    {
-        let mut active = e.active.lock().unwrap();
-        if active.len() >= inner.cfg.max_peers_per_torrent || !active.insert(addr) {
+/// Keeps a torrent supplied with connections: dials from its pool whenever there is room, and now and then
+/// gives up the connections doing the least so that others get their turn.
+async fn dial_loop(inner: Arc<Inner>, e: Arc<Entry>) {
+    let mut stop = e.stop.subscribe();
+    let mut ready = e.ready.subscribe();
+    let mut down = inner.shutdown.subscribe();
+    let mut moved = HashMap::new();
+    let mut judge_at = Instant::now() + TURNOVER;
+    loop {
+        if e.removed.load(Ordering::SeqCst) || *down.borrow() {
             return;
         }
+        if *ready.borrow() && e.error.lock().unwrap().is_some() {
+            return;
+        }
+        if *ready.borrow() && e.accepting() {
+            if Instant::now() >= judge_at {
+                judge_at = Instant::now() + TURNOVER;
+                turnover(&inner, &e, &mut moved);
+            }
+            fill(&inner, &e);
+        }
+        // woken by new addresses and freed places; the tick covers peers that have rested and global places
+        tokio::select! {
+            () = e.dial_wake.notified() => {}
+            () = tokio::time::sleep(Duration::from_millis(500)) => {}
+            _ = ready.changed() => {}
+            _ = stop.changed() => {}
+            _ = down.changed() => {}
+        }
     }
-    let (inner, e) = (inner.clone(), e.clone());
-    tokio::spawn(async move {
-        let mut slot = DialSlot { e: Some(e.clone()), addr };
-        if !wait_ready(&e).await {
+}
+
+/// Start dials while there is room for the connections they may become.
+fn fill(inner: &Arc<Inner>, e: &Arc<Entry>) {
+    let max = inner.cfg.max_peers_per_torrent;
+    // leave a few places for peers that connect to us
+    let target = if inner.cfg.listen.is_some() { max - max / 10 } else { max };
+    let seeding = e.t.is_complete();
+    loop {
+        let dialing = e.dialing.load(Ordering::Relaxed);
+        if dialing >= MAX_DIALING || dialing + e.peers.load(Ordering::Relaxed) >= target {
             return;
         }
         let Ok(permit) = inner.slots.clone().try_acquire_owned() else { return };
+        let Some(addr) = e.pool.lock().unwrap().take(Instant::now(), seeding) else { return };
+        if inner.blocked(addr.ip()) {
+            e.pool.lock().unwrap().report(addr, End::Bad, Instant::now());
+            continue;
+        }
+        spawn_dial(inner, e, addr, permit);
+    }
+}
+
+fn spawn_dial(inner: &Arc<Inner>, e: &Arc<Entry>, addr: SocketAddr, permit: OwnedSemaphorePermit) {
+    let slot = DialSlot::new(e, addr);
+    let (inner, e) = (inner.clone(), e.clone());
+    tokio::spawn(async move {
+        let mut slot = slot;
         let mut stop = e.stop.subscribe();
         let mut down = inner.shutdown.subscribe();
         let opened = tokio::select! {
             r = open_peer(&inner, &e, addr) => r,
-            _ = stop.wait_for(|s| *s) => None,
-            _ = down.wait_for(|s| *s) => None,
+            _ = stop.wait_for(|s| *s) => return,
+            _ = down.wait_for(|s| *s) => return,
         };
-        let Some((stream, theirs)) = opened else { return };
-        slot.e = None; // ownership of the slot moves into `Live`; forgetting the guard would leak the torrent
+        let (stream, theirs) = match opened {
+            Ok(opened) => opened,
+            Err(why) => {
+                slot.end = why;
+                return;
+            }
+        };
         let live = Live::new(&e, Some(addr)).with_transport(&stream, Some(addr));
+        slot.hand_over(); // the address is `Live`'s to report now
         drive(inner.clone(), e.clone(), permit, live, async {
-            let cfg = peer_cfg(&inner);
-            let _ = run_greeted(e.t.clone(), stream, theirs, cfg, Some(addr)).await;
+            let ended = run_greeted(e.t.clone(), stream, theirs, peer_cfg(&inner), Some(addr)).await;
+            how_it_went(&ended, e.t.is_complete())
         })
         .await;
     });
 }
 
+/// What a finished session says about dialing that peer again.
+fn how_it_went(ended: &Ended, complete: bool) -> End {
+    match ended.result {
+        Err(PeerError::TooManyHashFailures | PeerError::SelfConnection | PeerError::InfoHashMismatch) => End::Bad,
+        _ if ended.seed && complete => End::BothSeeds,
+        _ if ended.traded && !ended.closed => End::Useful,
+        _ => End::Useless,
+    }
+}
+
+/// Ask the connections that are not worth their place to close (see [`pool::give_up`]). `moved` holds what each
+/// had transferred at the last look.
+fn turnover(inner: &Inner, e: &Entry, moved: &mut HashMap<u64, u64>) {
+    let max = inner.cfg.max_peers_per_torrent;
+    // room is only scarce when the torrent is about full and someone is waiting
+    let waiting = e.peers.load(Ordering::Relaxed) + max / 10 >= max && e.pool.lock().unwrap().has_ready(Instant::now());
+    let (seeding, pieces) = (e.t.is_complete(), e.t.disk.num_pieces());
+    let slots = e.t.peer_slots.lock().unwrap();
+    let mut ids = Vec::with_capacity(slots.len());
+    let mut standings = Vec::with_capacity(slots.len());
+    for (&id, slot) in slots.iter() {
+        let l = &slot.live;
+        let total = l.stats.down.load(Ordering::Relaxed) + l.stats.up.load(Ordering::Relaxed);
+        ids.push(id);
+        standings.push(Standing {
+            age: l.since.elapsed(),
+            idle: moved.insert(id, total) == Some(total),
+            seed: l.pieces.load(Ordering::Relaxed) >= pieces,
+            interested: l.flags.load(Ordering::Relaxed) & flag::THEY_INTERESTED != 0,
+        });
+    }
+    moved.retain(|id, _| slots.contains_key(id));
+    for i in pool::give_up(&standings, PROVE_WITHIN, seeding, waiting, (max / 20).max(1)) {
+        slots[&ids[i]].live.close.store(true, Ordering::Relaxed);
+    }
+}
+
 /// Run a peer session until it ends, or the torrent is paused/removed, or the engine shuts down.
-async fn drive<F: std::future::Future<Output = ()>>(
+async fn drive<F: std::future::Future<Output = End>>(
     inner: Arc<Inner>,
     e: Arc<Entry>,
     permit: OwnedSemaphorePermit,
-    live: Live,
+    mut live: Live,
     session: F,
 ) {
     let mut stop = e.stop.subscribe();
     let mut down = inner.shutdown.subscribe();
     tokio::select! {
-        _ = session => {}
+        end = session => live.end = end,
         _ = stop.wait_for(|s| *s) => {}
         _ = down.wait_for(|s| *s) => {}
     }
-    drop(live);
+    // the global place first, so that the dialer woken by `live` finds it free
     drop(permit);
+    drop(live);
 }
 
 async fn accept_loop(inner: Arc<Inner>, listener: TcpListener) {
@@ -2300,11 +2438,11 @@ async fn connect_peer(inner: &Arc<Inner>, addr: SocketAddr) -> Option<PeerIo> {
 }
 
 /// Connect to a peer and shake hands, encrypted or not as the policy says. When the policy allows
-/// both and one way fails, the other is tried on a new connection.
-async fn open_peer(inner: &Arc<Inner>, e: &Arc<Entry>, addr: SocketAddr) -> Option<(Secured<PeerIo>, Handshake)> {
+/// both and one way fails, the other is tried on a new connection. The error says whether to try again later.
+async fn open_peer(inner: &Arc<Inner>, e: &Arc<Entry>, addr: SocketAddr) -> Result<(Secured<PeerIo>, Handshake), End> {
     let policy = inner.cfg.encryption;
     for &encrypt in policy.attempts() {
-        let io = connect_peer(inner, addr).await?;
+        let io = connect_peer(inner, addr).await.ok_or(End::Unreachable)?;
         let shake = async {
             let mut io = if encrypt {
                 mse::initiate(io, &e.t.info_hash, policy == Encryption::Require).await?
@@ -2315,13 +2453,13 @@ async fn open_peer(inner: &Arc<Inner>, e: &Arc<Entry>, addr: SocketAddr) -> Opti
             Ok::<_, PeerError>((io, theirs))
         };
         match timeout(inner.cfg.peer.handshake_timeout, shake).await {
-            Ok(Ok(opened)) => return Some(opened),
+            Ok(Ok(opened)) => return Ok(opened),
             // the peer talks to us fine; it is just not one we want
-            Ok(Err(PeerError::SelfConnection | PeerError::InfoHashMismatch)) => return None,
+            Ok(Err(PeerError::SelfConnection | PeerError::InfoHashMismatch)) => return Err(End::Bad),
             _ => {}
         }
     }
-    None
+    Err(End::Unreachable)
 }
 
 /// The handshake of an incoming connection, which shows by its first bytes whether it is encrypted.
@@ -2407,6 +2545,7 @@ async fn inbound(inner: Arc<Inner>, sock: PeerIo, remote: Option<SocketAddr>) ->
     let t = e.t.clone();
     drive(inner, e, permit, live, async move {
         let _ = accept_peer_with(t, sock, theirs, cfg, remote).await;
+        End::Dropped // nothing to dial back: we do not know where it listens
     })
     .await;
     Some(())

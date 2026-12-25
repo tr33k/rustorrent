@@ -1,5 +1,6 @@
 //! `rustorrent`: the command-line client. Argument parsing is in `cli`, what is drawn is in `display`,
-//! the diagnoses are in `insight`, runtime commands are in `command`; everything else is the library's
+//! the diagnoses are in `insight`, runtime commands are in `command`, `create` and `info` are in `tools`;
+//! everything else is the library's
 //! [`Engine`](rustorrent::engine::Engine) driven from here.
 
 mod cli;
@@ -8,6 +9,7 @@ mod display;
 mod insight;
 mod spark;
 mod stop;
+mod tools;
 
 use cli::{Command, Options, Ui};
 use command::{Cmd, SeedRule, Target};
@@ -51,6 +53,11 @@ fn home() -> Option<PathBuf> {
 fn main() -> ExitCode {
     let terminals = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     let mut given: Vec<String> = std::env::args().skip(1).collect();
+    match given.first().map(String::as_str) {
+        Some("create") => return tools::create_command(&given[1..]),
+        Some("info") => return tools::info(&given[1..]),
+        _ => {}
+    }
     // at a terminal, ~/.rustorrent/config holds the options one would otherwise type every time
     let config = home().map(|h| h.join("config")).filter(|c| terminals && c.is_file());
     if let Some(c) = config.as_ref().and_then(|c| c.to_str()) {

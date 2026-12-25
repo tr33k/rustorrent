@@ -8,6 +8,8 @@ rustorrent - a BitTorrent client
 
 USAGE:
     rustorrent [OPTIONS] <FILE.torrent | magnet:?...>...
+    rustorrent create [OPTIONS] <FILE or FOLDER>      make a .torrent (see 'create --help')
+    rustorrent info <FILE.torrent | magnet:?...>...   what is inside, and the magnet link
 
 A download that completes keeps seeding until you press Ctrl-C. Options you always want can go in
 ~/.rustorrent/config, one per line.
@@ -84,17 +86,18 @@ OUTPUT
     -q, --quiet                Print only errors
 
 TUNING (defaults in brackets)
-        --max-peers <N>        Connections per torrent [50]        --max-connections <N>  Connections in all [200]
+        --max-peers <N>        Connections per torrent [100]       --max-connections <N>  Connections in all [500]
         --connect-timeout <T>  Dial timeout [10s]                  --handshake-timeout <T> [10s]
+        --peer-retry <T>       Wait before dialing a peer again, longer each time it fails [10s]
         --socket-buffer <N>    Kernel socket buffers, 0 = OS default [1m]
         --recheck-threads <N>  Hashing threads when checking files [4]
         --announce-port <P>    Port told to trackers (behind a port forward)
         --tracker-timeout <T> [15s]  --tracker-min-interval <T> [30s]  --tracker-retry <T> [30s]
-        --tracker-max-retry <T> [15m]  --num-want <N> peers asked of a tracker [50]
+        --tracker-max-retry <T> [15m]  --num-want <N> peers asked of a tracker [200]
         --dht-bind <ADDR:PORT> UDP address of the DHT node [0.0.0.0:6881]
         --dht-bootstrap <H:P>  Bootstrap node, repeatable; replaces the built-in list
         --dht-timeout <T> [3s]  --dht-interval <T> lookup period [15m]  --dht-retry <T> [20s]
-        --metadata-timeout <T> Magnet metadata deadline [2m]       --metadata-fetchers <N> [4]
+        --metadata-timeout <T> Magnet metadata deadline [2m]       --metadata-fetchers <N> [16]
         --pipeline <N>         Block requests kept in flight per peer, to start with [32]
         --pipeline-max <N>     ... and at most [512]               --active-pieces <N> [4]
         --request-timeout <T> [30s]  --keepalive <T> [1m]  --idle-timeout <T> [2m]
@@ -134,6 +137,7 @@ pub struct Tuning {
     pub max_peers: Option<usize>,
     pub max_connections: Option<usize>,
     pub connect_timeout: Option<Duration>,
+    pub peer_retry: Option<Duration>,
     pub handshake_timeout: Option<Duration>,
     pub socket_buffer: Option<u32>,
     pub recheck_threads: Option<usize>,
@@ -181,6 +185,7 @@ impl Tuning {
         set!(c.max_peers_per_torrent, self.max_peers);
         set!(c.max_connections, self.max_connections);
         set!(c.connect_timeout, self.connect_timeout);
+        set!(c.peer_retry, self.peer_retry);
         set!(c.socket_buffer, self.socket_buffer);
         set!(c.recheck_threads, self.recheck_threads);
         c.announce_port = self.announce_port.or(c.announce_port);
@@ -595,6 +600,7 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Command, St
             "--connect-timeout" => {
                 o.tune.connect_timeout = Some(dur("--connect-timeout", &value("--connect-timeout")?)?)
             }
+            "--peer-retry" => o.tune.peer_retry = Some(dur("--peer-retry", &value("--peer-retry")?)?),
             "--handshake-timeout" => {
                 o.tune.handshake_timeout = Some(dur("--handshake-timeout", &value("--handshake-timeout")?)?)
             }
@@ -980,7 +986,7 @@ mod tests {
              --metadata-timeout 30s --metadata-fetchers 2 --pipeline 16 --pipeline-max 64 --active-pieces 8 \
              --request-timeout 20s --keepalive 45s --idle-timeout 90s --unchoke-slots 6 --rechoke-interval 5s \
              --optimistic-rounds 0 --snub-timeout 8s --no-endgame --endgame-pieces 5 --endgame-copies 2 \
-             --pex-interval 30s --max-hash-failures 7 --seed-check-interval 250ms x",
+             --pex-interval 30s --max-hash-failures 7 --seed-check-interval 250ms --peer-retry 3s x",
         );
         let mut c = rustorrent::engine::EngineConfig::default();
         o.tune.apply(&mut c);
@@ -990,6 +996,7 @@ mod tests {
             (80, 300, 2, 256 * 1024)
         );
         assert_eq!((c.connect_timeout, c.announce_port, c.tracker_num_want), (s(4), Some(51413), 25));
+        assert_eq!(c.peer_retry, s(3));
         assert_eq!(
             (c.tracker_timeout, c.tracker_min_interval, c.tracker_retry, c.tracker_max_retry),
             (s(5), s(60), s(7), s(540))

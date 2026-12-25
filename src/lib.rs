@@ -35,6 +35,7 @@
 //! | module | what it is |
 //! |---|---|
 //! | [`bencode`], [`metainfo`] | zero-copy decoder/encoder; v1, v2 and hybrid `.torrent` parsing, info-hash over the raw bytes |
+//! | [`create`] | making a `.torrent` from a file or folder |
 //! | [`wire`] | handshake and BEP 3/6/10/52 messages; partial input is `Ok(None)`, not an error |
 //! | [`picker`] | bitfields; O(1)-update rarest-first picker; endgame bookkeeping |
 //! | [`storage`], [`disk`] | piece/file layout, file and RAM backends, verify-then-write, threaded recheck |
@@ -49,6 +50,7 @@
 
 pub mod bencode;
 pub mod choker;
+pub mod create;
 pub mod dht;
 pub mod disk;
 pub mod engine;
@@ -64,6 +66,7 @@ mod partfile;
 pub mod peer;
 pub mod pex;
 pub mod picker;
+mod pool;
 pub mod proxy;
 mod resume;
 pub mod seeding;

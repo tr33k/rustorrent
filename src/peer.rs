@@ -1,7 +1,7 @@
 //! One peer session over any async byte stream (TCP, or an in-memory pipe in tests).
 use crate::choker::{ChokeParams, PeerStats};
 use crate::disk::{BlockOutcome, Buffered, DiskError, BLOCK, MAX_READ};
-use crate::picker::Bitfield;
+use crate::picker::{Bitfield, Picker};
 use crate::storage::Storage;
 use crate::torrent::{flag, Limits, PeerLive, Torrent};
 use crate::wire::{self, encode_piece_header, Handshake, Message};
@@ -149,8 +149,27 @@ const READ_CHUNK: usize = 128 * 1024;
 /// Most bytes of blocks read for one peer before writing them out. Queued requests past it wait their turn, so
 /// a peer that asks for much and takes nothing cannot make us hold it all.
 const MAX_SERVE_BYTES: u64 = 1 << 20;
+/// Most memory for the blocks of pieces nobody is fetching at the moment.
+const MAX_PARTIAL_BYTES: u64 = 128 << 20;
 
-type Finished = (u32, Result<BlockOutcome, DiskError>);
+/// A piece that was hashed: the verdict, and whether more than one peer may have contributed to it.
+type Finished = (u32, Result<BlockOutcome, DiskError>, bool);
+
+/// Hand a piece back to the picker. What has arrived of it is kept: whoever takes it up asks only for the rest.
+fn release_piece<S: Storage + 'static>(t: &Torrent<S>, picker: &mut Picker, piece: u32) {
+    if !picker.release(piece as usize) {
+        return; // somebody else is still fetching it
+    }
+    if !t.disk.has_data(piece) || !picker.keep_partial(piece as usize) {
+        picker.forget_data(piece as usize);
+        t.disk.discard(piece);
+        return;
+    }
+    let keep = (MAX_PARTIAL_BYTES / t.disk.layout().piece_length.max(1)).max(4) as usize;
+    while let Some(old) = picker.trim_partial(keep) {
+        t.disk.discard(old as u32);
+    }
+}
 
 struct Progress {
     piece: u32,
@@ -159,6 +178,8 @@ struct Progress {
     blocks: u32,
     /// Endgame: another session is fetching this piece too.
     dup: bool,
+    /// Some of its blocks may be here already.
+    partly: bool,
 }
 
 struct Session<S: Storage + 'static> {
@@ -332,6 +353,17 @@ where
     Ok(theirs)
 }
 
+/// How a session ended, for whoever decides whether to dial that peer again.
+pub(crate) struct Ended {
+    pub result: Result<(), PeerError>,
+    /// Data moved, one way or the other.
+    pub traded: bool,
+    /// The peer has every piece.
+    pub seed: bool,
+    /// We closed it to make room.
+    pub closed: bool,
+}
+
 /// Run a dialed connection whose handshake [`greet`] already did.
 pub(crate) async fn run_greeted<S, IO>(
     t: Arc<Torrent<S>>,
@@ -339,7 +371,7 @@ pub(crate) async fn run_greeted<S, IO>(
     theirs: Handshake,
     cfg: PeerConfig,
     remote: Option<SocketAddr>,
-) -> Result<(), PeerError>
+) -> Ended
 where
     S: Storage + 'static,
     IO: AsyncRead + AsyncWrite + Unpin + Send,
@@ -386,7 +418,7 @@ where
     })
     .await
     .map_err(|_| PeerError::Timeout("handshake"))??;
-    session(t, rd, wr, theirs, cfg, remote, initiator).await
+    session(t, rd, wr, theirs, cfg, remote, initiator).await.result
 }
 
 /// Continue as the responder on a connection whose handshake the caller already read
@@ -420,7 +452,7 @@ where
     })
     .await
     .map_err(|_| PeerError::Timeout("handshake"))??;
-    session(t, rd, wr, theirs, cfg, remote, false).await
+    session(t, rd, wr, theirs, cfg, remote, false).await.result
 }
 
 async fn session<S, R, W>(
@@ -431,7 +463,7 @@ async fn session<S, R, W>(
     cfg: PeerConfig,
     remote: Option<SocketAddr>,
     initiator: bool,
-) -> Result<(), PeerError>
+) -> Ended
 where
     S: Storage + 'static,
     R: AsyncRead + Unpin,
@@ -501,7 +533,14 @@ where
             s.pex_id = s.t.pex.register(a, crate::pex::FLAG_OUTGOING);
         }
     }
-    s.drive(&mut rd, &mut wr, fin_rx).await
+    let result = s.drive(&mut rd, &mut wr, fin_rx).await;
+    let moved = |c: &std::sync::atomic::AtomicU64| c.load(std::sync::atomic::Ordering::Relaxed);
+    Ended {
+        result,
+        traded: moved(&s.pstats.down) + moved(&s.pstats.up) > 0,
+        seed: s.n > 0 && s.peer_bf.count_ones() == s.n,
+        closed: s.live.close.load(std::sync::atomic::Ordering::Relaxed),
+    }
     // `s` is dropped here, or when this future is cancelled: Drop releases everything
 }
 
@@ -586,16 +625,16 @@ impl<S: Storage + 'static> Session<S> {
                     inbuf.drain(..pos);
                     self.serve_reads(&mut out).await?;
                 }
-                Some((done, res)) = fin_rx.recv() => {
+                Some((done, res, mixed)) = fin_rx.recv() => {
                     self.finishing -= 1;
                     self.verifying.retain(|p| *p != done);
                     match res? {
                         BlockOutcome::PieceVerified => self.update_interest(&mut out),
-                        BlockOutcome::PieceFailed => {
+                        BlockOutcome::PieceFailed if !mixed => {
                             self.fails += 1;
                             if self.fails >= self.cfg.max_hash_failures { return Err(PeerError::TooManyHashFailures); }
                         }
-                        BlockOutcome::Buffered | BlockOutcome::Duplicate => {}
+                        BlockOutcome::PieceFailed | BlockOutcome::Buffered | BlockOutcome::Duplicate => {}
                     }
                     self.refill(&mut out);
                 }
@@ -639,6 +678,9 @@ impl<S: Storage + 'static> Session<S> {
                     Err(RecvError::Closed) => {}
                 },
                 _ = tick.tick() => {
+                    if self.live.close.load(std::sync::atomic::Ordering::Relaxed) {
+                        return Ok(()); // the engine wants this place for someone else
+                    }
                     let now = Instant::now();
                     // silence caused by our own download limit is not the peer's fault
                     let throttled = self.dl_pause > now;
@@ -899,14 +941,20 @@ impl<S: Storage + 'static> Session<S> {
                         tokio::task::spawn_blocking(move || {
                             crate::stat!(PIECES_FINISHED);
                             let r = t.disk.finish_piece(piece);
+                            let mut mixed = false;
                             match &r {
                                 Ok(BlockOutcome::PieceVerified) => t.piece_done(index as usize),
                                 _ => {
-                                    t.picker.lock().unwrap().release(index as usize);
+                                    let mut picker = t.picker.lock().unwrap();
+                                    mixed = picker.is_mixed(index as usize);
+                                    if picker.release(index as usize) {
+                                        picker.forget_data(index as usize);
+                                    }
+                                    drop(picker);
                                     t.notify_work();
                                 }
                             }
-                            let _ = tx.send((index, r));
+                            let _ = tx.send((index, r, mixed));
                         });
                     }
                 }
@@ -1048,9 +1096,7 @@ impl<S: Storage + 'static> Session<S> {
         self.inflight.retain(|&(piece, _), _| piece != index);
         if let Some(at) = self.cur.iter().position(|p| p.piece == index) {
             self.cur.remove(at);
-            if self.t.picker.lock().unwrap().release(index as usize) {
-                self.t.disk.discard(index);
-            }
+            release_piece(&self.t, &mut self.t.picker.lock().unwrap(), index);
             self.t.notify_work();
         }
     }
@@ -1115,11 +1161,11 @@ impl<S: Storage + 'static> Session<S> {
                         break;
                     }
                     let mut dup = false;
-                    let mut picked = None;
+                    let mut picked;
                     {
                         let mut picker = self.t.picker.lock().unwrap();
                         let bf = askable.as_ref().unwrap_or(&self.peer_bf);
-                        picked = picked.or_else(|| picker.pick(bf));
+                        picked = if self.snubbed { picker.pick_fresh(bf) } else { picker.pick(bf) };
                         // nothing new to ask for: help with a piece somebody else is fetching
                         if picked.is_none()
                             && self.cfg.endgame
@@ -1134,10 +1180,15 @@ impl<S: Storage + 'static> Session<S> {
                             );
                             dup = picked.is_some();
                         }
+                        if let Some(p) = picked {
+                            picker.mark_source(p, self.cid);
+                        }
                     }
                     let Some(piece) = picked else { break };
                     let plen = self.t.disk.layout().piece_len(piece) as u32;
-                    self.cur.push(Progress { piece: piece as u32, plen, next: 0, blocks: plen.div_ceil(BLOCK), dup });
+                    let blocks = plen.div_ceil(BLOCK);
+                    let partly = dup || self.t.disk.has_data(piece as u32);
+                    self.cur.push(Progress { piece: piece as u32, plen, next: 0, blocks, dup, partly });
                     self.cur.len() - 1
                 }
             };
@@ -1145,7 +1196,7 @@ impl<S: Storage + 'static> Session<S> {
                 self.last_block = Instant::now();
             }
             let p = &mut self.cur[i];
-            if p.dup {
+            if p.partly {
                 // do not ask for what is already here
                 while p.next < p.blocks && self.t.disk.has_block(p.piece, p.next * BLOCK) {
                     p.next += 1;
@@ -1194,10 +1245,8 @@ impl<S: Storage + 'static> Session<S> {
             return;
         }
         let mut picker = self.t.picker.lock().unwrap();
-        for piece in &lost {
-            if picker.release(*piece as usize) {
-                self.t.disk.discard(*piece);
-            }
+        for &piece in &lost {
+            release_piece(&self.t, &mut picker, piece);
         }
         drop(picker);
         self.cur.retain(|p| !lost.contains(&p.piece));
@@ -1256,10 +1305,7 @@ impl<S: Storage + 'static> Session<S> {
         }
         let mut picker = self.t.picker.lock().unwrap();
         for p in self.cur.drain(..) {
-            // what is buffered is only ours to throw away when nobody else is fetching the piece too
-            if picker.release(p.piece as usize) {
-                self.t.disk.discard(p.piece);
-            }
+            release_piece(&self.t, &mut picker, p.piece);
         }
         drop(picker);
         self.inflight.clear();
@@ -1623,6 +1669,83 @@ mod tests {
         assert_eq!(n, 4);
         drop(p);
         assert_eq!(l.disk.buffered_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn blocks_already_received_are_not_asked_for_again() {
+        let data = payload(PIECE); // one piece of two blocks
+        let tb = torrent_bytes(&data);
+        let meta = Metainfo::parse(&tb).unwrap();
+        let l = leecher(&meta, 2);
+        fn greeting() -> Vec<u8> {
+            let mut m = Vec::new();
+            Message::Bitfield(&[0x80]).encode_into(&mut m);
+            Message::Unchoke.encode_into(&mut m);
+            m
+        }
+        // the first peer sends one block and is gone
+        let block = data[..16384].to_vec();
+        let _ = fake_peer(&l, fast_cfg(), |mut s| async move {
+            let mut inb = Vec::new();
+            s.write_all(&greeting()).await.unwrap();
+            until(&mut s, &mut inb, |m| matches!(m, Message::Request { begin: 0, .. }).then_some(())).await;
+            let mut m = Vec::new();
+            Message::Piece { index: 0, begin: 0, block: &block }.encode_into(&mut m);
+            s.write_all(&m).await.unwrap();
+        })
+        .await;
+        assert_eq!(l.disk.buffered_bytes(), 16384, "what arrived is kept");
+
+        let (block, t) = (data[16384..].to_vec(), l.clone());
+        let _ = fake_peer(&l, fast_cfg(), |mut s| async move {
+            let mut inb = Vec::new();
+            s.write_all(&greeting()).await.unwrap();
+            let first = until(&mut s, &mut inb, |m| match m {
+                Message::Request { begin, .. } => Some(*begin),
+                _ => None,
+            })
+            .await;
+            assert_eq!(first, 16384, "only the missing block is asked for");
+            let mut m = Vec::new();
+            Message::Piece { index: 0, begin: 16384, block: &block }.encode_into(&mut m);
+            s.write_all(&m).await.unwrap();
+            wait_done(&t).await;
+        })
+        .await;
+        assert_eq!(l.progress(), (1, 1));
+        let mut got = vec![0u8; data.len()];
+        l.disk.storage().read_at(0, &mut got).unwrap();
+        assert_eq!(got, data);
+    }
+
+    #[tokio::test]
+    async fn choking_in_the_middle_of_a_bad_piece_does_not_escape_the_blame() {
+        let data = payload(PIECE); // one piece of two blocks
+        let tb = torrent_bytes(&data);
+        let meta = Metainfo::parse(&tb).unwrap();
+        let l = leecher(&meta, 2);
+        let mut bad = data.clone();
+        bad[100] ^= 0xff;
+        let cfg = PeerConfig { max_hash_failures: 3, ..fast_cfg() };
+        let r = fake_peer(&l, cfg, |mut s| async move {
+            let mut inb = Vec::new();
+            let mut m = Vec::new();
+            Message::Bitfield(&[0x80]).encode_into(&mut m);
+            Message::Unchoke.encode_into(&mut m);
+            s.write_all(&m).await.unwrap();
+            for _ in 0..3 {
+                until(&mut s, &mut inb, |m| matches!(m, Message::Request { begin: 0, .. }).then_some(())).await;
+                let mut m = Vec::new();
+                Message::Piece { index: 0, begin: 0, block: &bad[..16384] }.encode_into(&mut m);
+                Message::Choke.encode_into(&mut m);
+                Message::Unchoke.encode_into(&mut m);
+                Message::Piece { index: 0, begin: 16384, block: &bad[16384..] }.encode_into(&mut m);
+                s.write_all(&m).await.unwrap();
+            }
+            std::future::pending::<()>().await;
+        });
+        let r = timeout(Duration::from_secs(10), r).await.expect("the peer was never blamed");
+        assert!(matches!(r, Err(PeerError::TooManyHashFailures)), "{r:?}");
     }
 
     #[tokio::test]

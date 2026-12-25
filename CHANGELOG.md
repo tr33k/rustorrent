@@ -6,6 +6,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); version
 ## [Unreleased]
 
 ### Added
+- `rustorrent create` makes a `.torrent` from a file or folder, and `rustorrent info` shows what is in a torrent or magnet
+  link. Library: `rustorrent::create`, `magnet::Magnet::{of, to_uri}`.
+- `--peer-retry`, `EngineConfig::peer_retry`. **Breaking:** new field on `EngineConfig`.
 - `~/.rustorrent/config` is read when run in a terminal.
 - **Fast resume:** a clean stop is recorded and the next start skips the full check. `EngineConfig::fast_resume`; on in
   the client (`--no-resume` disables it).
@@ -51,6 +54,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); version
 - Project files: licences, contributing and security notes, architecture doc, CI workflow, task runner, bench and check scripts.
 
 ### Changed
+- Connections are kept full: every address heard of is remembered and dialed as places free up, failing ones ever more
+  rarely, and in a full torrent connections that move nothing make way.
+- Defaults: 100 connections per torrent (was 50), 500 in all (was 200), 200 peers asked of a tracker (was 50) and 16
+  magnet metadata fetchers (was 4).
+- Every tracker tier is announced to, not only the first that answers; private torrents still use one at a time (BEP 27).
+  `TorrentStats::tracker` sums up what the tiers said.
 - The dashboard is laid out in aligned sections, wraps long messages, and shows the swarm as dots with connected seeders jumping. The peer table is now
   opt-in (`--peers N`), and only warnings are listed.
 - **Breaking:** new fields on `EngineConfig`, `TlsConfig`, `Metainfo`, `FileEntry`, `Magnet`, `FileSpan` and `Layout`,
@@ -58,6 +67,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); version
 - **Breaking:** a completed download now keeps seeding. `--no-seed` restores exiting on completion.
 
 ### Fixed
+- Peers found while a torrent was full were forgotten, and a dropped one was not dialed again until a tracker or the
+  DHT returned it.
+- What had arrived of a piece was thrown away when its peer choked us or left.
 - A magnet link gave up on a peer after one failed connection, and timed out when that was the only peer.
 - With no port specified, the engine could run without uTP when the chosen TCP port was not free for UDP.
 - Startup through the DHT took about 30 seconds to find the first peer.

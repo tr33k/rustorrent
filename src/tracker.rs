@@ -691,6 +691,16 @@ impl TrackerList {
     pub fn is_empty(&self) -> bool {
         self.tiers.is_empty()
     }
+    /// One list per tier, so that each can be announced to on its own. Tiers past `max` stay together in the
+    /// last list.
+    pub fn split(mut self, max: usize) -> Vec<TrackerList> {
+        let rest = self.tiers.split_off(self.tiers.len().min(max.max(1) - 1));
+        let mut lists: Vec<TrackerList> = self.tiers.into_iter().map(|t| TrackerList { tiers: vec![t] }).collect();
+        if !rest.is_empty() {
+            lists.push(TrackerList { tiers: rest });
+        }
+        lists
+    }
     pub fn tiers(&self) -> &[Vec<String>] {
         &self.tiers
     }

@@ -1,4 +1,6 @@
 //! Magnet links (BEP 9): `magnet:?xt=urn:btih:<hash>&dn=<name>&tr=<tracker>&x.pe=<host:port>`.
+use crate::metainfo::Metainfo;
+use crate::tracker::percent_encode;
 use std::fmt;
 use std::net::SocketAddr;
 
@@ -19,6 +21,48 @@ pub struct Magnet {
     pub peers: Vec<SocketAddr>,
     /// Web seeds (`ws`).
     pub web_seeds: Vec<String>,
+}
+
+impl Magnet {
+    /// The link that leads to this torrent: its hashes, name, trackers and web seeds.
+    pub fn of(meta: &Metainfo<'_>) -> Magnet {
+        let listed: Vec<&String> = if meta.announce_list.is_empty() {
+            meta.announce.iter().collect()
+        } else {
+            meta.announce_list.iter().flatten().collect()
+        };
+        let mut trackers: Vec<String> = Vec::new();
+        for url in listed {
+            if trackers.len() < MAX_TRACKERS && !trackers.contains(url) {
+                trackers.push(url.clone());
+            }
+        }
+        Magnet {
+            info_hash: meta.info_hash,
+            info_hash_v2: meta.info_hash_v2,
+            name: Some(meta.name.clone()),
+            trackers,
+            peers: Vec::new(),
+            web_seeds: meta.web_seeds.clone(),
+        }
+    }
+
+    /// The link as text; [`parse`] reads it back.
+    pub fn to_uri(&self) -> String {
+        let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+        let text = |s: &str| percent_encode(s.as_bytes());
+        let mut parts = Vec::new();
+        // the short hash of a v2-only torrent is the start of its long one, and only the long one is linked
+        if self.info_hash_v2.is_none_or(|h| h[..20] != self.info_hash) {
+            parts.push(format!("xt=urn:btih:{}", hex(&self.info_hash)));
+        }
+        parts.extend(self.info_hash_v2.map(|h| format!("xt=urn:btmh:1220{}", hex(&h))));
+        parts.extend(self.name.iter().map(|n| format!("dn={}", text(n))));
+        parts.extend(self.trackers.iter().map(|u| format!("tr={}", text(u))));
+        parts.extend(self.web_seeds.iter().map(|u| format!("ws={}", text(u))));
+        parts.extend(self.peers.iter().map(|p| format!("x.pe={p}")));
+        format!("magnet:?{}", parts.join("&"))
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -296,6 +340,25 @@ mod tests {
         let m = parse(&u).unwrap();
         assert_eq!(m.trackers.len(), MAX_TRACKERS);
         assert_eq!(m.name.as_deref(), Some("abc"), "control characters removed");
+    }
+
+    #[test]
+    fn a_written_link_reads_back_the_same() {
+        let long = [0xAB; 32];
+        let v1 = Magnet {
+            info_hash: want(),
+            info_hash_v2: None,
+            name: Some("a b&c=d%+.iso".into()),
+            trackers: vec!["http://t.example/announce?k=1&x=2".into(), "udp://u.example:80".into()],
+            peers: vec!["10.0.0.1:5".parse().unwrap(), "[::1]:7".parse().unwrap()],
+            web_seeds: vec!["https://w.example/a b/".into()],
+        };
+        let hybrid = Magnet { info_hash_v2: Some(long), ..v1.clone() };
+        let v2 = Magnet { info_hash: long[..20].try_into().unwrap(), ..hybrid.clone() };
+        for m in [v1, hybrid, v2.clone()] {
+            assert_eq!(parse(&m.to_uri()), Ok(m));
+        }
+        assert!(!v2.to_uri().contains("btih"), "a v2-only torrent has no v1 hash to give");
     }
 
     #[test]

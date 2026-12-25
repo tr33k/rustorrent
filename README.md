@@ -6,7 +6,7 @@ A BitTorrent client and library written in Rust.
 [![Quality gate](https://sonarcloud.io/api/project_badges/measure?project=tr33k_rustorrent&metric=alert_status)](https://sonarcloud.io/summary/new_code?id=tr33k_rustorrent)
 ![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)
 
-rustorrent is an implementation of the BitTorrent protocol built on [Tokio](https://tokio.rs). It provides an
+rustorrent is an implementation of the BitTorrent protocol built on [Tokio](https://tokio.rs). It provides a
 command-line client with a live dashboard and an embeddable engine, contains no `unsafe` code, and does not wrap libtorrent.
 
 The project is pre-1.0: the API may change between releases. See [Limitations](docs/LIMITATIONS.md).
@@ -19,6 +19,8 @@ The project is pre-1.0: the API may change between releases. See [Limitations](d
 - **Privacy controls:** SOCKS5 proxy and IP blocklists
 - **Bandwidth and seeding rules:** global and per-peer limits; stop by ratio, time or inactivity
 - **Selective and sequential downloading**
+- **Busy connections:** unreachable peers are retried with backoff, idle ones make way, every tracker is asked
+- **Torrent tools:** make a `.torrent` from a file or folder, or see what is in one and get its magnet link
 - **Scriptable:** plain and JSON output, and commands on standard input
 
 ## Installation
@@ -49,7 +51,8 @@ encryption = require
 
 ```sh
 rustorrent --no-seed -o downloads file.torrent     # download, then exit
-rustorrent --list-files file.torrent               # show the contents of a torrent
+rustorrent info file.torrent                       # contents and magnet link
+rustorrent create -t udp://host:6969 my-folder     # make my-folder.torrent
 rustorrent --files 2,4-6 file.torrent              # download selected files
 rustorrent --proxy socks5://host:1080 file.torrent # connect through a proxy
 rustorrent --ui json file.torrent                  # machine-readable progress
