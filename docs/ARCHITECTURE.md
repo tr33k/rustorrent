@@ -55,7 +55,8 @@ deferred uploads, and a tick (timeouts, snub check, PEX, lost-piece sweep). At t
 `publish()`es its observable state (flags, in-flight and queued counts) into atomics if anything changed.
 
 **Requesting** (`refill`): keep `depth` blocks outstanding. `depth` starts at `PeerConfig::pipeline` and then follows the
-peer's speed, about three seconds of what it delivers, up to `pipeline_max`. Round-trip time is deliberately left out: it
+peer's speed, about three seconds of what it delivers, up to `pipeline_max`, growing by at most one request per block
+received. Round-trip time is deliberately left out: it
 includes the wait behind our own requests, so a queue sized by it feeds on itself. Blocks come from the piece(s) the session currently owns; when it needs
 another piece it asks the picker. When the picker has nothing new and every missing piece is already taken, the session
 joins another session on a piece instead (endgame).

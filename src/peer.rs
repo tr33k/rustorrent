@@ -61,7 +61,7 @@ impl From<DiskError> for PeerError {
 #[derive(Debug, Clone)]
 pub struct PeerConfig {
     /// Outstanding block requests per peer at the start. The queue then follows the peer's speed: about three seconds
-    /// of what it delivers.
+    /// of what it delivers, growing by at most one request per block received.
     pub pipeline: usize,
     /// The most that queue may grow to (set it to `pipeline` to keep the queue fixed).
     pub pipeline_max: usize,
@@ -264,6 +264,8 @@ struct Session<S: Storage + 'static> {
 /// Speed alone decides it. A round trip timed while our own requests wait ahead includes that wait, so a queue sized
 /// by round trips asks for an ever longer one.
 struct RateMeter {
+    /// The queue the measured speed calls for.
+    want: usize,
     /// When the window being filled began, and the bytes in it. `None` until the first block.
     window: Option<(Instant, u64)>,
     /// The fastest window of the current second and of the one before.
@@ -272,8 +274,16 @@ struct RateMeter {
 }
 
 impl RateMeter {
-    fn new(now: Instant) -> Self {
-        RateMeter { window: None, best: [0.0; 2], second: now }
+    fn new(now: Instant, start: usize) -> Self {
+        RateMeter { want: start, window: None, best: [0.0; 2], second: now }
+    }
+    /// The queue to keep after one more block, now `depth`: toward what the speed calls for, up by at most one so
+    /// that a quick burst cannot fill it, and down at once.
+    fn depth_after(&mut self, now: Instant, bytes: usize, depth: usize, cfg: &PeerConfig) -> usize {
+        if let Some(rate) = self.sample(now, bytes) {
+            self.want = queue_for(rate, cfg);
+        }
+        self.want.min(depth + 1)
     }
     /// Feed one received block; returns the speed in bytes per second when a window closes.
     fn sample(&mut self, now: Instant, bytes: usize) -> Option<f64> {
@@ -508,7 +518,7 @@ where
         reads: Vec::new(),
         bpp,
         depth,
-        meter: RateMeter::new(Instant::now()),
+        meter: RateMeter::new(Instant::now(), depth),
         cleaned: false,
         ext: hs.supports_extensions(),
         snubbed: false,
@@ -925,9 +935,7 @@ impl<S: Storage + 'static> Session<S> {
                 if self.snubbed {
                     self.set_snubbed(false); // it answered the probe
                 }
-                if let Some(rate) = self.meter.sample(self.last_block, block.len()) {
-                    self.depth = queue_for(rate, &self.cfg);
-                }
+                self.depth = self.meter.depth_after(self.last_block, block.len(), self.depth, &self.cfg);
                 match self.t.disk.buffer_block(index, begin, block)? {
                     Buffered::Pending => {}
                     Buffered::Duplicate => {
@@ -1753,18 +1761,18 @@ mod tests {
     fn the_request_queue_follows_the_peers_speed() {
         let cfg = PeerConfig::default();
         let mut now = Instant::now();
-        let mut meter = RateMeter::new(now);
+        let mut meter = RateMeter::new(now, cfg.pipeline);
         let mut depth = cfg.pipeline;
         // a block every `gap` microseconds, `count` times over
         let mut deliver = |gap: u64, count: usize| {
             for _ in 0..count {
                 now += Duration::from_micros(gap);
-                if let Some(rate) = meter.sample(now, BLOCK as usize) {
-                    depth = queue_for(rate, &cfg);
-                }
+                depth = meter.depth_after(now, BLOCK as usize, depth, &cfg);
             }
             depth
         };
+        let burst = deliver(5_000, 40);
+        assert!(burst > cfg.pipeline && burst <= cfg.pipeline + 40, "a burst adds no more than it delivered: {burst}");
         assert_eq!(deliver(15_625, 640), 192, "1 MiB/s for ten seconds: three seconds of it");
         assert_eq!(deliver(30_000_000, 1), 192, "a pause says nothing about the speed");
         assert_eq!(deliver(1_000_000, 10), MIN_QUEUE, "a slow peer is left with little to sit on");
