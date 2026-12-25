@@ -2,8 +2,10 @@
 use rustorrent::engine::{Engine, EngineConfig};
 use rustorrent::lsd::LsdConfig;
 use sha1::{Digest, Sha1};
+use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::time::Duration;
+use tokio::net::UdpSocket;
 
 const PLEN: usize = 32 * 1024;
 
@@ -19,8 +21,22 @@ fn torrent(data: &[u8], private: bool) -> Vec<u8> {
     t
 }
 
-fn free_port() -> SocketAddr {
-    std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap()
+/// Stands in for the multicast group: what one engine sends here is passed on to the others. Each engine takes
+/// whatever port is free, so no port is picked first and bound later, when something else may hold it.
+async fn group() -> SocketAddr {
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = socket.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut members, mut buf) = (HashSet::new(), [0u8; 1500]);
+        loop {
+            let Ok((n, from)) = socket.recv_from(&mut buf).await else { continue };
+            members.insert(from);
+            for &to in members.iter().filter(|&&to| to != from) {
+                let _ = socket.send_to(&buf[..n], to).await;
+            }
+        }
+    });
+    addr
 }
 
 /// Two engines told of each other only through discovery. Does the download finish?
@@ -31,16 +47,20 @@ async fn found(tag: &str, private: bool) -> bool {
     let _ = (std::fs::remove_dir_all(&from), std::fs::remove_dir_all(&to));
     std::fs::create_dir_all(&from).unwrap();
     std::fs::write(from.join("blob"), &data).unwrap();
-    let (a, b) = (free_port(), free_port());
-    let cfg = |listen, send_to| EngineConfig {
+    let group = group().await;
+    let cfg = || EngineConfig {
         listen: Some("127.0.0.1:0".parse().unwrap()),
-        lsd: Some(LsdConfig { listen, send_to, interval: Duration::from_secs(1) }),
+        lsd: Some(LsdConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            send_to: group,
+            interval: Duration::from_secs(1),
+        }),
         ..Default::default()
     };
-    let seeder = Engine::start(cfg(a, b)).await.unwrap();
+    let seeder = Engine::start(cfg()).await.unwrap();
     let s = seeder.add_torrent(&torrent(&data, private), &from).await.unwrap();
     s.wait_complete().await;
-    let leecher = Engine::start(cfg(b, a)).await.unwrap();
+    let leecher = Engine::start(cfg()).await.unwrap();
     let h = leecher.add_torrent(&torrent(&data, private), &to).await.unwrap();
     let done = tokio::time::timeout(Duration::from_secs(5), h.wait_complete()).await.is_ok();
     let _ = (std::fs::remove_dir_all(from), std::fs::remove_dir_all(to));
