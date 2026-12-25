@@ -1,11 +1,11 @@
 //! One peer session over any async byte stream (TCP, or an in-memory pipe in tests).
 use crate::choker::{ChokeParams, PeerStats};
 use crate::disk::{BlockOutcome, Buffered, DiskError, BLOCK, MAX_READ};
-use crate::picker::Bitfield;
+use crate::picker::{Bitfield, Picker};
 use crate::storage::Storage;
 use crate::torrent::{flag, Limits, PeerLive, Torrent};
 use crate::wire::{self, encode_piece_header, Handshake, Message};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fmt;
 use std::io;
 use std::net::SocketAddr;
@@ -60,9 +60,10 @@ impl From<DiskError> for PeerError {
 
 #[derive(Debug, Clone)]
 pub struct PeerConfig {
-    /// Minimum outstanding block requests per peer (the starting depth).
+    /// Outstanding block requests per peer at the start. The queue then follows the peer's speed: about three seconds
+    /// of what it delivers, growing by at most one request per block received.
     pub pipeline: usize,
-    /// Upper bound the adaptive depth may grow to (set equal to `pipeline` to disable adapting).
+    /// The most that queue may grow to (set it to `pipeline` to keep the queue fixed).
     pub pipeline_max: usize,
     /// Pieces being downloaded from one peer at the same time.
     pub active_pieces: usize,
@@ -138,6 +139,10 @@ impl Default for PeerConfig {
     }
 }
 
+/// How long the requests queued on one peer should take it to serve.
+const QUEUE_TIME: Duration = Duration::from_secs(3);
+/// The least an adapting queue shrinks to: a slow peer should not sit on more than this.
+const MIN_QUEUE: usize = 4;
 /// Upload requests accepted per received batch.
 const MAX_BATCH_REQUESTS: usize = 4096;
 /// Pieces a new peer may fetch from us while choked (BEP 6), and the most of theirs we remember.
@@ -149,8 +154,27 @@ const READ_CHUNK: usize = 128 * 1024;
 /// Most bytes of blocks read for one peer before writing them out. Queued requests past it wait their turn, so
 /// a peer that asks for much and takes nothing cannot make us hold it all.
 const MAX_SERVE_BYTES: u64 = 1 << 20;
+/// Most memory for the blocks of pieces nobody is fetching at the moment.
+const MAX_PARTIAL_BYTES: u64 = 128 << 20;
 
-type Finished = (u32, Result<BlockOutcome, DiskError>);
+/// A piece that was hashed: the verdict, and whether more than one peer may have contributed to it.
+type Finished = (u32, Result<BlockOutcome, DiskError>, bool);
+
+/// Hand a piece back to the picker. What has arrived of it is kept: whoever takes it up asks only for the rest.
+fn release_piece<S: Storage + 'static>(t: &Torrent<S>, picker: &mut Picker, piece: u32) {
+    if !picker.release(piece as usize) {
+        return; // somebody else is still fetching it
+    }
+    if !t.disk.has_data(piece) || !picker.keep_partial(piece as usize) {
+        picker.forget_data(piece as usize);
+        t.disk.discard(piece);
+        return;
+    }
+    let keep = (MAX_PARTIAL_BYTES / t.disk.layout().piece_length.max(1)).max(4) as usize;
+    while let Some(old) = picker.trim_partial(keep) {
+        t.disk.discard(old as u32);
+    }
+}
 
 struct Progress {
     piece: u32,
@@ -159,6 +183,8 @@ struct Progress {
     blocks: u32,
     /// Endgame: another session is fetching this piece too.
     dup: bool,
+    /// Some of its blocks may be here already.
+    partly: bool,
 }
 
 struct Session<S: Storage + 'static> {
@@ -178,7 +204,7 @@ struct Session<S: Storage + 'static> {
     got_bitfield: bool,
     told: Bitfield,
     cur: Vec<Progress>,
-    inflight: HashMap<(u32, u32), Instant>,
+    inflight: HashSet<(u32, u32)>,
     fails: u32,
     fast: bool,
     /// Pieces we let this peer fetch while choked, and how many such requests it has left.
@@ -195,9 +221,9 @@ struct Session<S: Storage + 'static> {
     reads: Vec<(u32, u32, u32)>,
     /// Blocks per piece (for sizing how many pieces must be active).
     bpp: usize,
-    /// Current target number of outstanding requests, adapted to this peer's link.
+    /// Current target number of outstanding requests, adapted to this peer's speed.
     depth: usize,
-    est: LinkEstimator,
+    meter: RateMeter,
     cleaned: bool,
     /// Peer speaks the extension protocol (BEP 10).
     ext: bool,
@@ -233,54 +259,62 @@ struct Session<S: Storage + 'static> {
     meta_served: usize,
 }
 
-/// Bandwidth-delay estimator in the spirit of BBR: windowed-max bandwidth x minimum RTT.
-struct LinkEstimator {
-    min_rtt: Duration,
-    rtt_epoch: Instant,
-    win_start: Instant,
-    win_bytes: u64,
-    bw_cur: f64,
-    bw_prev: f64,
-    bw_epoch: Instant,
+/// How fast one peer has been delivering, to size its request queue.
+///
+/// Speed alone decides it. A round trip timed while our own requests wait ahead includes that wait, so a queue sized
+/// by round trips asks for an ever longer one.
+struct RateMeter {
+    /// The queue the measured speed calls for.
+    want: usize,
+    /// When the window being filled began, and the bytes in it. `None` until the first block.
+    window: Option<(Instant, u64)>,
+    /// The fastest window of the current second and of the one before.
+    best: [f64; 2],
+    second: Instant,
 }
 
-impl LinkEstimator {
-    fn new() -> Self {
-        let now = Instant::now();
-        LinkEstimator {
-            min_rtt: Duration::from_secs(1),
-            rtt_epoch: now,
-            win_start: now,
-            win_bytes: 0,
-            bw_cur: 0.0,
-            bw_prev: 0.0,
-            bw_epoch: now,
-        }
+impl RateMeter {
+    fn new(now: Instant, start: usize) -> Self {
+        RateMeter { want: start, window: None, best: [0.0; 2], second: now }
     }
-    /// Feed one received block; returns the bandwidth-delay product in bytes once there is enough data.
-    fn sample(&mut self, sent: Instant, bytes: usize) -> Option<f64> {
-        let now = Instant::now();
-        let rtt = now.duration_since(sent);
-        if rtt < self.min_rtt || now.duration_since(self.rtt_epoch) > Duration::from_secs(10) {
-            self.min_rtt = rtt;
-            self.rtt_epoch = now;
+    /// The queue to keep after one more block, now `depth`: toward what the speed calls for, up by at most one so
+    /// that a quick burst cannot fill it, and down at once.
+    fn depth_after(&mut self, now: Instant, bytes: usize, depth: usize, cfg: &PeerConfig) -> usize {
+        if let Some(rate) = self.sample(now, bytes) {
+            self.want = queue_for(rate, cfg);
         }
-        self.win_bytes += bytes as u64;
-        let el = now.duration_since(self.win_start);
-        if el < self.min_rtt.max(Duration::from_millis(10)) {
+        self.want.min(depth + 1)
+    }
+    /// Feed one received block; returns the speed in bytes per second when a window closes.
+    fn sample(&mut self, now: Instant, bytes: usize) -> Option<f64> {
+        let Some((since, sum)) = &mut self.window else {
+            self.window = Some((now, 0)); // the first block only starts the clock
+            return None;
+        };
+        *sum += bytes as u64;
+        let elapsed = now.duration_since(*since);
+        if elapsed < Duration::from_millis(100) {
             return None;
         }
-        let bw = self.win_bytes as f64 / el.as_secs_f64();
-        self.win_start = now;
-        self.win_bytes = 0;
-        if now.duration_since(self.bw_epoch) > Duration::from_secs(1) {
-            self.bw_prev = self.bw_cur; // rotate: forget samples older than ~2 s
-            self.bw_cur = 0.0;
-            self.bw_epoch = now;
+        let rate = *sum as f64 / elapsed.as_secs_f64();
+        (*since, *sum) = (now, 0);
+        // the best of a second or two, so that one quiet spell does not shrink the queue
+        if now.duration_since(self.second) > Duration::from_secs(1) {
+            self.best = [0.0, self.best[0]];
+            self.second = now;
         }
-        self.bw_cur = self.bw_cur.max(bw);
-        Some(self.bw_cur.max(self.bw_prev) * self.min_rtt.as_secs_f64())
+        self.best[0] = self.best[0].max(rate);
+        Some(self.best[0].max(self.best[1]))
     }
+}
+
+/// The request queue for a peer that delivers `rate` bytes per second: what it serves in [`QUEUE_TIME`].
+fn queue_for(rate: f64, cfg: &PeerConfig) -> usize {
+    if cfg.pipeline_max <= cfg.pipeline {
+        return cfg.pipeline; // not adapting
+    }
+    let want = (rate * QUEUE_TIME.as_secs_f64() / f64::from(BLOCK)).ceil() as usize;
+    want.clamp(cfg.pipeline.min(MIN_QUEUE), cfg.pipeline_max)
 }
 
 /// One socket read of at most `chunk` bytes appended to `buf`.
@@ -332,6 +366,17 @@ where
     Ok(theirs)
 }
 
+/// How a session ended, for whoever decides whether to dial that peer again.
+pub(crate) struct Ended {
+    pub result: Result<(), PeerError>,
+    /// Data moved, one way or the other.
+    pub traded: bool,
+    /// The peer has every piece.
+    pub seed: bool,
+    /// We closed it to make room.
+    pub closed: bool,
+}
+
 /// Run a dialed connection whose handshake [`greet`] already did.
 pub(crate) async fn run_greeted<S, IO>(
     t: Arc<Torrent<S>>,
@@ -339,7 +384,7 @@ pub(crate) async fn run_greeted<S, IO>(
     theirs: Handshake,
     cfg: PeerConfig,
     remote: Option<SocketAddr>,
-) -> Result<(), PeerError>
+) -> Ended
 where
     S: Storage + 'static,
     IO: AsyncRead + AsyncWrite + Unpin + Send,
@@ -386,7 +431,7 @@ where
     })
     .await
     .map_err(|_| PeerError::Timeout("handshake"))??;
-    session(t, rd, wr, theirs, cfg, remote, initiator).await
+    session(t, rd, wr, theirs, cfg, remote, initiator).await.result
 }
 
 /// Continue as the responder on a connection whose handshake the caller already read
@@ -420,7 +465,7 @@ where
     })
     .await
     .map_err(|_| PeerError::Timeout("handshake"))??;
-    session(t, rd, wr, theirs, cfg, remote, false).await
+    session(t, rd, wr, theirs, cfg, remote, false).await.result
 }
 
 async fn session<S, R, W>(
@@ -431,7 +476,7 @@ async fn session<S, R, W>(
     cfg: PeerConfig,
     remote: Option<SocketAddr>,
     initiator: bool,
-) -> Result<(), PeerError>
+) -> Ended
 where
     S: Storage + 'static,
     R: AsyncRead + Unpin,
@@ -460,7 +505,7 @@ where
         got_bitfield: false,
         told: Bitfield::new(n),
         cur: Vec::new(),
-        inflight: HashMap::new(),
+        inflight: HashSet::new(),
         fails: 0,
         fast: hs.supports_fast(),
         granted: Vec::new(),
@@ -473,7 +518,7 @@ where
         reads: Vec::new(),
         bpp,
         depth,
-        est: LinkEstimator::new(),
+        meter: RateMeter::new(Instant::now(), depth),
         cleaned: false,
         ext: hs.supports_extensions(),
         snubbed: false,
@@ -501,7 +546,14 @@ where
             s.pex_id = s.t.pex.register(a, crate::pex::FLAG_OUTGOING);
         }
     }
-    s.drive(&mut rd, &mut wr, fin_rx).await
+    let result = s.drive(&mut rd, &mut wr, fin_rx).await;
+    let moved = |c: &std::sync::atomic::AtomicU64| c.load(std::sync::atomic::Ordering::Relaxed);
+    Ended {
+        result,
+        traded: moved(&s.pstats.down) + moved(&s.pstats.up) > 0,
+        seed: s.n > 0 && s.peer_bf.count_ones() == s.n,
+        closed: s.live.close.load(std::sync::atomic::Ordering::Relaxed),
+    }
     // `s` is dropped here, or when this future is cancelled: Drop releases everything
 }
 
@@ -586,16 +638,16 @@ impl<S: Storage + 'static> Session<S> {
                     inbuf.drain(..pos);
                     self.serve_reads(&mut out).await?;
                 }
-                Some((done, res)) = fin_rx.recv() => {
+                Some((done, res, mixed)) = fin_rx.recv() => {
                     self.finishing -= 1;
                     self.verifying.retain(|p| *p != done);
                     match res? {
                         BlockOutcome::PieceVerified => self.update_interest(&mut out),
-                        BlockOutcome::PieceFailed => {
+                        BlockOutcome::PieceFailed if !mixed => {
                             self.fails += 1;
                             if self.fails >= self.cfg.max_hash_failures { return Err(PeerError::TooManyHashFailures); }
                         }
-                        BlockOutcome::Buffered | BlockOutcome::Duplicate => {}
+                        BlockOutcome::PieceFailed | BlockOutcome::Buffered | BlockOutcome::Duplicate => {}
                     }
                     self.refill(&mut out);
                 }
@@ -639,6 +691,9 @@ impl<S: Storage + 'static> Session<S> {
                     Err(RecvError::Closed) => {}
                 },
                 _ = tick.tick() => {
+                    if self.live.close.load(std::sync::atomic::Ordering::Relaxed) {
+                        return Ok(()); // the engine wants this place for someone else
+                    }
                     let now = Instant::now();
                     // silence caused by our own download limit is not the peer's fault
                     let throttled = self.dl_pause > now;
@@ -796,7 +851,7 @@ impl<S: Storage + 'static> Session<S> {
                 }
             }
             Message::RejectRequest { index, begin, .. } => {
-                if self.fast && self.inflight.remove(&(index, begin)).is_some() {
+                if self.fast && self.inflight.remove(&(index, begin)) {
                     self.give_up_piece(index);
                     self.refill(out);
                 }
@@ -871,20 +926,16 @@ impl<S: Storage + 'static> Session<S> {
                 self.reads.push((index, begin, length)); // served in one batch after this read
             }
             Message::Piece { index, begin, block } => {
-                let Some(sent) = self.inflight.remove(&(index, begin)) else {
+                if !self.inflight.remove(&(index, begin)) {
                     return Ok(()); // unsolicited or late (after choke): ignore
-                };
+                }
                 self.t.downloaded.fetch_add(block.len() as u64, std::sync::atomic::Ordering::Relaxed);
                 self.pstats.down.fetch_add(block.len() as u64, std::sync::atomic::Ordering::Relaxed);
                 self.last_block = Instant::now();
                 if self.snubbed {
                     self.set_snubbed(false); // it answered the probe
                 }
-                if let Some(bdp) = self.est.sample(sent, block.len()) {
-                    // headroom of 2x lets the window keep growing until the link, not the window, limits us
-                    let want = (bdp * 2.0 / f64::from(BLOCK)).ceil() as usize;
-                    self.depth = want.clamp(self.cfg.pipeline, self.cfg.pipeline_max.max(self.cfg.pipeline));
-                }
+                self.depth = self.meter.depth_after(self.last_block, block.len(), self.depth, &self.cfg);
                 match self.t.disk.buffer_block(index, begin, block)? {
                     Buffered::Pending => {}
                     Buffered::Duplicate => {
@@ -899,14 +950,20 @@ impl<S: Storage + 'static> Session<S> {
                         tokio::task::spawn_blocking(move || {
                             crate::stat!(PIECES_FINISHED);
                             let r = t.disk.finish_piece(piece);
+                            let mut mixed = false;
                             match &r {
                                 Ok(BlockOutcome::PieceVerified) => t.piece_done(index as usize),
                                 _ => {
-                                    t.picker.lock().unwrap().release(index as usize);
+                                    let mut picker = t.picker.lock().unwrap();
+                                    mixed = picker.is_mixed(index as usize);
+                                    if picker.release(index as usize) {
+                                        picker.forget_data(index as usize);
+                                    }
+                                    drop(picker);
                                     t.notify_work();
                                 }
                             }
-                            let _ = tx.send((index, r));
+                            let _ = tx.send((index, r, mixed));
                         });
                     }
                 }
@@ -1045,12 +1102,10 @@ impl<S: Storage + 'static> Session<S> {
     /// The peer refused a block: hand the whole piece back so that somebody else fetches it.
     fn give_up_piece(&mut self, index: u32) {
         self.rejected.insert(index);
-        self.inflight.retain(|&(piece, _), _| piece != index);
+        self.inflight.retain(|&(piece, _)| piece != index);
         if let Some(at) = self.cur.iter().position(|p| p.piece == index) {
             self.cur.remove(at);
-            if self.t.picker.lock().unwrap().release(index as usize) {
-                self.t.disk.discard(index);
-            }
+            release_piece(&self.t, &mut self.t.picker.lock().unwrap(), index);
             self.t.notify_work();
         }
     }
@@ -1115,11 +1170,11 @@ impl<S: Storage + 'static> Session<S> {
                         break;
                     }
                     let mut dup = false;
-                    let mut picked = None;
+                    let mut picked;
                     {
                         let mut picker = self.t.picker.lock().unwrap();
                         let bf = askable.as_ref().unwrap_or(&self.peer_bf);
-                        picked = picked.or_else(|| picker.pick(bf));
+                        picked = if self.snubbed { picker.pick_fresh(bf) } else { picker.pick(bf) };
                         // nothing new to ask for: help with a piece somebody else is fetching
                         if picked.is_none()
                             && self.cfg.endgame
@@ -1134,10 +1189,15 @@ impl<S: Storage + 'static> Session<S> {
                             );
                             dup = picked.is_some();
                         }
+                        if let Some(p) = picked {
+                            picker.mark_source(p, self.cid);
+                        }
                     }
                     let Some(piece) = picked else { break };
                     let plen = self.t.disk.layout().piece_len(piece) as u32;
-                    self.cur.push(Progress { piece: piece as u32, plen, next: 0, blocks: plen.div_ceil(BLOCK), dup });
+                    let blocks = plen.div_ceil(BLOCK);
+                    let partly = dup || self.t.disk.has_data(piece as u32);
+                    self.cur.push(Progress { piece: piece as u32, plen, next: 0, blocks, dup, partly });
                     self.cur.len() - 1
                 }
             };
@@ -1145,7 +1205,7 @@ impl<S: Storage + 'static> Session<S> {
                 self.last_block = Instant::now();
             }
             let p = &mut self.cur[i];
-            if p.dup {
+            if p.partly {
                 // do not ask for what is already here
                 while p.next < p.blocks && self.t.disk.has_block(p.piece, p.next * BLOCK) {
                     p.next += 1;
@@ -1158,7 +1218,7 @@ impl<S: Storage + 'static> Session<S> {
             let length = BLOCK.min(p.plen - begin);
             p.next += 1;
             Message::Request { index: p.piece, begin, length }.encode_into(out);
-            self.inflight.insert((p.piece, begin), Instant::now());
+            self.inflight.insert((p.piece, begin));
         }
     }
 
@@ -1167,7 +1227,7 @@ impl<S: Storage + 'static> Session<S> {
     fn piece_finished(&mut self, index: u32, out: &mut Vec<u8>) {
         let Some(pos) = self.cur.iter().position(|p| p.piece == index) else { return };
         self.cur.remove(pos);
-        let waiting: Vec<(u32, u32)> = self.inflight.keys().filter(|k| k.0 == index).copied().collect();
+        let waiting: Vec<(u32, u32)> = self.inflight.iter().filter(|k| k.0 == index).copied().collect();
         for (i, begin) in waiting {
             let plen = self.t.disk.layout().piece_len(i as usize) as u32;
             Message::Cancel { index: i, begin, length: BLOCK.min(plen.saturating_sub(begin)) }.encode_into(out);
@@ -1187,17 +1247,15 @@ impl<S: Storage + 'static> Session<S> {
         let lost: Vec<u32> = self
             .cur
             .iter()
-            .filter(|p| p.next >= p.blocks && !inflight.keys().any(|k| k.0 == p.piece))
+            .filter(|p| p.next >= p.blocks && !inflight.iter().any(|k| k.0 == p.piece))
             .map(|p| p.piece)
             .collect();
         if lost.is_empty() {
             return;
         }
         let mut picker = self.t.picker.lock().unwrap();
-        for piece in &lost {
-            if picker.release(*piece as usize) {
-                self.t.disk.discard(*piece);
-            }
+        for &piece in &lost {
+            release_piece(&self.t, &mut picker, piece);
         }
         drop(picker);
         self.cur.retain(|p| !lost.contains(&p.piece));
@@ -1239,7 +1297,7 @@ impl<S: Storage + 'static> Session<S> {
     /// the others, and ask it for a single piece to see whether it comes back.
     fn snub(&mut self, out: &mut Vec<u8>) {
         self.set_snubbed(true);
-        let waiting: Vec<(u32, u32)> = self.inflight.keys().copied().collect();
+        let waiting: Vec<(u32, u32)> = self.inflight.iter().copied().collect();
         for (index, begin) in waiting {
             let plen = self.t.disk.layout().piece_len(index as usize) as u32;
             Message::Cancel { index, begin, length: BLOCK.min(plen.saturating_sub(begin)) }.encode_into(out);
@@ -1256,10 +1314,7 @@ impl<S: Storage + 'static> Session<S> {
         }
         let mut picker = self.t.picker.lock().unwrap();
         for p in self.cur.drain(..) {
-            // what is buffered is only ours to throw away when nobody else is fetching the piece too
-            if picker.release(p.piece as usize) {
-                self.t.disk.discard(p.piece);
-            }
+            release_piece(&self.t, &mut picker, p.piece);
         }
         drop(picker);
         self.inflight.clear();
@@ -1623,6 +1678,107 @@ mod tests {
         assert_eq!(n, 4);
         drop(p);
         assert_eq!(l.disk.buffered_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn blocks_already_received_are_not_asked_for_again() {
+        let data = payload(PIECE); // one piece of two blocks
+        let tb = torrent_bytes(&data);
+        let meta = Metainfo::parse(&tb).unwrap();
+        let l = leecher(&meta, 2);
+        fn greeting() -> Vec<u8> {
+            let mut m = Vec::new();
+            Message::Bitfield(&[0x80]).encode_into(&mut m);
+            Message::Unchoke.encode_into(&mut m);
+            m
+        }
+        // the first peer sends one block and is gone
+        let block = data[..16384].to_vec();
+        let _ = fake_peer(&l, fast_cfg(), |mut s| async move {
+            let mut inb = Vec::new();
+            s.write_all(&greeting()).await.unwrap();
+            until(&mut s, &mut inb, |m| matches!(m, Message::Request { begin: 0, .. }).then_some(())).await;
+            let mut m = Vec::new();
+            Message::Piece { index: 0, begin: 0, block: &block }.encode_into(&mut m);
+            s.write_all(&m).await.unwrap();
+        })
+        .await;
+        assert_eq!(l.disk.buffered_bytes(), 16384, "what arrived is kept");
+
+        let (block, t) = (data[16384..].to_vec(), l.clone());
+        let _ = fake_peer(&l, fast_cfg(), |mut s| async move {
+            let mut inb = Vec::new();
+            s.write_all(&greeting()).await.unwrap();
+            let first = until(&mut s, &mut inb, |m| match m {
+                Message::Request { begin, .. } => Some(*begin),
+                _ => None,
+            })
+            .await;
+            assert_eq!(first, 16384, "only the missing block is asked for");
+            let mut m = Vec::new();
+            Message::Piece { index: 0, begin: 16384, block: &block }.encode_into(&mut m);
+            s.write_all(&m).await.unwrap();
+            wait_done(&t).await;
+        })
+        .await;
+        assert_eq!(l.progress(), (1, 1));
+        let mut got = vec![0u8; data.len()];
+        l.disk.storage().read_at(0, &mut got).unwrap();
+        assert_eq!(got, data);
+    }
+
+    #[tokio::test]
+    async fn choking_in_the_middle_of_a_bad_piece_does_not_escape_the_blame() {
+        let data = payload(PIECE); // one piece of two blocks
+        let tb = torrent_bytes(&data);
+        let meta = Metainfo::parse(&tb).unwrap();
+        let l = leecher(&meta, 2);
+        let mut bad = data.clone();
+        bad[100] ^= 0xff;
+        let cfg = PeerConfig { max_hash_failures: 3, ..fast_cfg() };
+        let r = fake_peer(&l, cfg, |mut s| async move {
+            let mut inb = Vec::new();
+            let mut m = Vec::new();
+            Message::Bitfield(&[0x80]).encode_into(&mut m);
+            Message::Unchoke.encode_into(&mut m);
+            s.write_all(&m).await.unwrap();
+            for _ in 0..3 {
+                until(&mut s, &mut inb, |m| matches!(m, Message::Request { begin: 0, .. }).then_some(())).await;
+                let mut m = Vec::new();
+                Message::Piece { index: 0, begin: 0, block: &bad[..16384] }.encode_into(&mut m);
+                Message::Choke.encode_into(&mut m);
+                Message::Unchoke.encode_into(&mut m);
+                Message::Piece { index: 0, begin: 16384, block: &bad[16384..] }.encode_into(&mut m);
+                s.write_all(&m).await.unwrap();
+            }
+            std::future::pending::<()>().await;
+        });
+        let r = timeout(Duration::from_secs(10), r).await.expect("the peer was never blamed");
+        assert!(matches!(r, Err(PeerError::TooManyHashFailures)), "{r:?}");
+    }
+
+    #[test]
+    fn the_request_queue_follows_the_peers_speed() {
+        let cfg = PeerConfig::default();
+        let mut now = Instant::now();
+        let mut meter = RateMeter::new(now, cfg.pipeline);
+        let mut depth = cfg.pipeline;
+        // a block every `gap` microseconds, `count` times over
+        let mut deliver = |gap: u64, count: usize| {
+            for _ in 0..count {
+                now += Duration::from_micros(gap);
+                depth = meter.depth_after(now, BLOCK as usize, depth, &cfg);
+            }
+            depth
+        };
+        let burst = deliver(5_000, 40);
+        assert!(burst > cfg.pipeline && burst <= cfg.pipeline + 40, "a burst adds no more than it delivered: {burst}");
+        assert_eq!(deliver(15_625, 640), 192, "1 MiB/s for ten seconds: three seconds of it");
+        assert_eq!(deliver(30_000_000, 1), 192, "a pause says nothing about the speed");
+        assert_eq!(deliver(1_000_000, 10), MIN_QUEUE, "a slow peer is left with little to sit on");
+        assert_eq!(deliver(100, 50_000), cfg.pipeline_max, "a fast one stops at the limit");
+        let fixed = PeerConfig { pipeline: 8, pipeline_max: 8, ..PeerConfig::default() };
+        assert_eq!(queue_for(1e9, &fixed), 8, "a fixed queue stays fixed");
     }
 
     #[tokio::test]

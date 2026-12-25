@@ -81,3 +81,19 @@ torrent.set_seed_policy(SeedPolicy {
 A stopped torrent reports `State::Finished` and a `stop_reason`. `resume()` starts a new seeding period; if the ratio is
 already met it stops again immediately, so change the policy first. `EngineConfig::seed_policy` sets the default, and
 rules are checked every `seed_check_interval`.
+
+## Making a torrent
+
+```rust
+use rustorrent::create::{create, CreateOptions};
+use rustorrent::magnet::Magnet;
+use rustorrent::metainfo::Metainfo;
+
+let opts = CreateOptions { trackers: vec!["udp://tracker.example:6969".into()], ..Default::default() };
+let bytes = create("my-folder".as_ref(), &opts, |done, total| println!("{done}/{total}"))?;
+println!("{}", Magnet::of(&Metainfo::parse(&bytes)?).to_uri());
+```
+
+`create` reads the files once and returns the bytes of a v1 `.torrent`. Each tracker is a tier of its own, and the piece
+size follows from the total size unless `piece_length` says otherwise. It blocks: call it from a blocking thread in async
+code.

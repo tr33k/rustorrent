@@ -7,6 +7,7 @@ rustorrent downloads the torrents it is given, shows their progress, and then se
 ## Contents
 
 - [Command line](#command-line)
+- [Making and inspecting torrents](#making-and-inspecting-torrents)
 - [Options](#options)
 - [Configuration file](#configuration-file)
 - [Display modes](#display-modes)
@@ -18,6 +19,8 @@ rustorrent downloads the torrents it is given, shows their progress, and then se
 
 ```text
 rustorrent [OPTIONS] <FILE.torrent | magnet:?...>...
+rustorrent create [OPTIONS] <FILE or FOLDER>
+rustorrent info <FILE.torrent | magnet:?...>...
 ```
 
 ```sh
@@ -47,6 +50,29 @@ A stop signal (Ctrl-C and Ctrl-Break everywhere, `SIGTERM` and `SIGHUP` on Unix)
 summary, tells each tracker that it is leaving (at most 5 seconds) and exits. A second signal quits at once. Closing a
 Windows console window, logging off and shutting down are not covered, because Windows ends the process immediately.
 
+## Making and inspecting torrents
+
+```sh
+rustorrent create -t udp://tracker.example:6969 -t https://other.example/announce my-folder
+rustorrent info my-folder.torrent
+```
+
+`create` hashes a file or a folder and writes `<name>.torrent` in the current directory, then prints the info hash, the
+magnet link and the command that seeds it. An existing file is never overwritten. Links inside the folder are not
+followed.
+
+| Option | Description |
+|---|---|
+| `-t`, `--tracker URL` | `http`, `https` or `udp` tracker (repeatable; each gets a tier of its own) |
+| `-w`, `--web-seed URL` | A web server that has the files (repeatable) |
+| `-o`, `--output FILE` | Where to write the torrent |
+| `--comment TEXT` | A note carried in the torrent |
+| `--private` | Peers come from the trackers only (BEP 27) |
+| `--piece-size N` | A power of two from `16k` to `128m`; chosen from the size by default |
+
+`info` shows a torrent's name, hashes, size, trackers, files and magnet link without joining the swarm. Given a magnet
+link, it shows what the link says.
+
 ## Options
 
 `rustorrent --help` lists every option, including engine tuning. The common ones:
@@ -69,6 +95,13 @@ Windows console window, logging off and shutting down are not covered, because W
 | `--lsd` | Find peers on the local network |
 | `--no-utp`, `--utp-only`, `--no-ipv6` | Restrict transports |
 | `--upnp` | Ask the router to forward the ports |
+| `--max-peers N`, `--max-connections N` | Connections for one torrent (100) and in all (500) |
+| `--peer-retry T` | Wait before dialing a peer again (`10s`), longer after each failure |
+
+Every address heard of is kept, and connections are filled from that list as places free up. A peer that cannot be
+reached waits longer each time; one that traded is asked back soon. When a torrent is full and others are waiting,
+connections that have moved nothing lately make way, and a seeding torrent lets other seeds go. Every tracker tier is
+announced to, except for private torrents, which use one tracker at a time (BEP 27).
 
 ### Privacy and security
 
@@ -83,7 +116,7 @@ Windows console window, logging off and shutting down are not covered, because W
 
 | Option | Description |
 |---|---|
-| `--list-files` | Print the numbered files of a `.torrent` and exit |
+| `--list-files` | Print the numbered files of a `.torrent` and exit (`info` shows more) |
 | `--files LIST`, `--skip LIST` | Download only these, or all but these (for example `1,3-5`) |
 | `--first LIST` | Fetch these files first |
 | `--sequential` | Fetch pieces in order |

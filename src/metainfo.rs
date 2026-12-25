@@ -148,14 +148,7 @@ impl<'a> Metainfo<'a> {
         }
 
         // the engine keeps data for skipped files in `.<info hash>.parts`; no torrent may write there
-        let side_file = |p: &String| {
-            let hex = p.strip_prefix('.').and_then(|p| {
-                let p = p.to_ascii_lowercase();
-                [".parts", ".resume", ".resume-new"].iter().find_map(|end| p.strip_suffix(end).map(str::to_owned))
-            });
-            hex.is_some_and(|h| h.len() == 40 && h.bytes().all(|b| b.is_ascii_hexdigit()))
-        };
-        if files.iter().any(|f| f.path.first().is_some_and(side_file)) {
+        if files.iter().any(|f| f.path.first().is_some_and(|p| is_side_file(p))) {
             return Err(Error::Invalid("a file is named like the engine's own side file"));
         }
 
@@ -442,7 +435,7 @@ fn portable_name(s: &str) -> String {
 }
 
 /// A single path component that cannot escape its directory.
-fn safe_component(b: &[u8]) -> Option<String> {
+pub(crate) fn safe_component(b: &[u8]) -> Option<String> {
     let s = core::str::from_utf8(b).ok()?;
     let bad = s.is_empty()
         || s == "."
@@ -455,6 +448,15 @@ fn safe_component(b: &[u8]) -> Option<String> {
         let s: String = s.chars().map(|c| if crate::printable(c) { c } else { '_' }).collect();
         Some(if cfg!(windows) { portable_name(&s) } else { s })
     }
+}
+
+/// Is this the name of a file the engine keeps beside a download: `.<info hash>.parts` or `.resume`?
+pub(crate) fn is_side_file(name: &str) -> bool {
+    let hex = name.strip_prefix('.').and_then(|p| {
+        let p = p.to_ascii_lowercase();
+        [".parts", ".resume", ".resume-new"].iter().find_map(|end| p.strip_suffix(end).map(str::to_owned))
+    });
+    hex.is_some_and(|h| h.len() == 40 && h.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 #[cfg(test)]

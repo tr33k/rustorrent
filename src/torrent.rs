@@ -8,7 +8,7 @@ use crate::picker::{Bitfield, Picker, Priority};
 use crate::storage::Storage;
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{broadcast, mpsc, watch};
@@ -51,6 +51,8 @@ pub struct PeerLive {
     pub inflight: AtomicUsize,
     /// Block requests from the peer waiting to be served.
     pub queued: AtomicUsize,
+    /// Set to have the session end, to make room for another.
+    pub(crate) close: AtomicBool,
     rate: Mutex<RateSample>,
 }
 #[derive(Debug)]
@@ -73,6 +75,7 @@ impl PeerLive {
             pieces: AtomicUsize::new(0),
             inflight: AtomicUsize::new(0),
             queued: AtomicUsize::new(0),
+            close: AtomicBool::new(false),
             rate: Mutex::new(RateSample { at: now, down: 0, up: 0, down_rate: 0.0, up_rate: 0.0 }),
         }
     }

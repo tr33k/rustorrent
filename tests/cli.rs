@@ -1529,3 +1529,63 @@ async fn files_can_be_listed_and_chosen() {
     assert_eq!(o.status.code(), Some(1));
     assert!(err(&o).contains("file 7 does not exist"), "{}", err(&o));
 }
+
+#[test]
+fn create_makes_a_torrent_the_client_accepts_and_info_describes_it() {
+    let d = Tmp::new("make");
+    let folder = d.join("my album");
+    std::fs::create_dir_all(folder.join("extras")).unwrap();
+    std::fs::write(folder.join("track.bin"), content(200_000)).unwrap();
+    std::fs::write(folder.join("extras").join("notes.txt"), b"liner notes").unwrap();
+    let made = d.join("album.torrent");
+    let tracker = "http://127.0.0.1:1/announce";
+    let o = run(&["create", "-t", tracker, "--comment", "first pressing", "-o", p(&made), p(&folder)], 20);
+    assert!(o.status.success(), "{}", err(&o));
+    let text = out(&o);
+    assert!(
+        text.contains("info hash") && text.contains("magnet:?xt=urn:btih:") && text.contains("to seed it:"),
+        "{text}"
+    );
+
+    let o = run(&["info", p(&made)], 20);
+    assert!(o.status.success(), "{}", err(&o));
+    let told = out(&o);
+    for want in ["my album", "2 files", tracker, "first pressing", "magnet:?xt=urn:btih:", "track.bin", "notes.txt"] {
+        assert!(told.contains(want), "no {want:?} in {told}");
+    }
+    // the link is the same one `create` gave, and can itself be described
+    let link = told.lines().find_map(|l| l.trim().strip_prefix("magnet ")).unwrap().trim();
+    assert!(text.contains(link), "{text}");
+    let o = run(&["info", link], 20);
+    assert!(o.status.success() && out(&o).contains("my album"), "{}", err(&o));
+
+    // the client finds every piece in place, so the hashes are right
+    let o = run(&["--no-seed", "--no-dht", "--no-listen", "-o", p(&d.0), p(&made)], 30);
+    assert!(o.status.success(), "{}{}", out(&o), err(&o));
+    assert!(out(&o).contains("0 B downloaded"), "{}", out(&o));
+
+    let o = run(&["create", "-o", p(&made), p(&folder)], 20);
+    assert_eq!(o.status.code(), Some(1), "an existing file is never overwritten");
+    assert!(err(&o).contains("already exists"), "{}", err(&o));
+}
+
+#[test]
+fn create_and_info_explain_what_is_wrong() {
+    let d = Tmp::new("make-bad");
+    let gone = d.join("nothing here");
+    for (args, code, needle) in [
+        (&["create"][..], 2, "file or folder"),
+        (&["create", "--private", "x"][..], 2, "--tracker"),
+        (&["create", "-t", "tracker.example", "x"][..], 2, "not a URL"),
+        (&["create", "--piece-size", "lots", "x"][..], 2, "piece size"),
+        (&["create", p(&gone)][..], 1, "nothing here"),
+        (&["info", p(&gone)][..], 1, "nothing here"),
+        (&["info", "magnet:?dn=x"][..], 1, "magnet"),
+    ] {
+        let o = run(args, 20);
+        assert_eq!(o.status.code(), Some(code), "{args:?}: {}", err(&o));
+        assert!(err(&o).contains(needle), "{args:?}: {}", err(&o));
+    }
+    let o = run(&["create", "--help"], 10);
+    assert!(o.status.success() && out(&o).contains("--piece-size"));
+}

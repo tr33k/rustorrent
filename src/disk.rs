@@ -78,7 +78,8 @@ pub struct Disk<S: Storage> {
     writing: AtomicUsize,
 }
 
-const POOL_MAX: usize = 64;
+/// Most memory kept in recycled piece buffers (never fewer than two of them).
+const POOL_BYTES: u64 = 64 << 20;
 
 /// What each piece has to hash to.
 enum Expected {
@@ -147,15 +148,23 @@ impl<S: Storage> Disk<S> {
         let mut map = self.buffers.lock().unwrap();
         map.entry(piece).or_insert_with(|| {
             let mut data = self.pool.lock().unwrap().pop().unwrap_or_default();
-            data.resize(plen as usize, 0); // only touches bytes beyond the recycled length
-            data.truncate(plen as usize);
+            data.clear();
+            // room for the whole piece, but memory is only used up as blocks arrive
+            data.reserve_exact(plen as usize);
             PieceBuffer { data, got: vec![false; total_blocks], count: 0 }
         });
         let buf = map.get_mut(&piece).unwrap();
         if buf.got[bi] {
             return Ok(Buffered::Duplicate);
         }
-        buf.data[begin as usize..begin as usize + data.len()].copy_from_slice(data);
+        // blocks are aligned and sized exactly, so one lies either wholly inside what is there or wholly past it
+        let start = begin as usize;
+        if start >= buf.data.len() {
+            buf.data.resize(start, 0);
+            buf.data.extend_from_slice(data);
+        } else {
+            buf.data[start..start + data.len()].copy_from_slice(data);
+        }
         buf.got[bi] = true;
         buf.count += 1;
         if buf.count < total_blocks {
@@ -171,8 +180,9 @@ impl<S: Storage> Disk<S> {
         let pi = piece.index as usize;
         let ok = self.hashes.matches(pi, &piece.data);
         let written = if ok { self.guarded_write(self.layout.piece_offset(pi), &piece.data) } else { Ok(()) };
+        let keep = (POOL_BYTES / self.layout.piece_length.max(1)).clamp(2, 64) as usize;
         let mut pool = self.pool.lock().unwrap();
-        if pool.len() < POOL_MAX {
+        if pool.len() < keep {
             pool.push(piece.data);
         }
         drop(pool);
@@ -223,7 +233,10 @@ impl<S: Storage> Disk<S> {
         Ok(())
     }
 
-    /// Drop a partially received piece (peer disconnected, timeout...).
+    /// Has any block of this piece been received and not yet written?
+    pub fn has_data(&self, piece: u32) -> bool {
+        self.buffers.lock().unwrap().contains_key(&piece)
+    }
     /// Is this block already buffered (received, its piece not finished yet)?
     pub fn has_block(&self, piece: u32, begin: u32) -> bool {
         self.buffers
@@ -232,6 +245,7 @@ impl<S: Storage> Disk<S> {
             .get(&piece)
             .is_some_and(|b| b.got.get((begin / BLOCK) as usize).copied().unwrap_or(false))
     }
+    /// Drop a partially received piece.
     pub fn discard(&self, piece: u32) {
         self.buffers.lock().unwrap().remove(&piece);
     }
@@ -343,6 +357,24 @@ mod tests {
         let mut b = vec![0u8; 5000];
         disk.read_block(1, 30_000, &mut b[..2768]).unwrap();
         assert_eq!(&b[..2768], &data[32768 + 30_000..32768 + 32768]);
+    }
+
+    #[test]
+    fn blocks_may_arrive_with_gaps_and_in_any_order() {
+        let data = payload(2 * 65536);
+        let torrent = build(&data, &[data.len()], 65536);
+        let m = Metainfo::parse(&torrent).unwrap();
+        let disk = Disk::new(&m, MemStorage::new(m.total_length));
+        // twice over, so the second round reuses the first one's buffer, old contents and all
+        for piece in 0..2u32 {
+            let mut last = BlockOutcome::Buffered;
+            for b in [2u32, 0, 3, 1] {
+                let at = (piece * 65536 + b * BLOCK) as usize;
+                last = disk.add_block(piece, b * BLOCK, &data[at..at + BLOCK as usize]).unwrap();
+            }
+            assert_eq!(last, BlockOutcome::PieceVerified, "piece {piece}");
+        }
+        assert_eq!(disk.storage().snapshot(), data);
     }
 
     #[test]
