@@ -37,6 +37,7 @@
 - **Fast resume** records finished pieces at a clean stop. It relies on file size and modification time, so a change that
   preserves both is not detected. `--no-resume` checks everything.
 - A snubbed peer keeps one probe piece until the request times out.
+- Requests already sent are not withdrawn when a peer slows down, so one that starts fast can sit on pieces for a while.
 - A piece fetched from several peers that fails its hash check is fetched again, but none of them is blamed.
 - On Windows, the first write far into a new large file makes NTFS fill the gap before it with zeros, which can stall
   the start of a big download.

@@ -5,7 +5,7 @@ use crate::picker::{Bitfield, Picker};
 use crate::storage::Storage;
 use crate::torrent::{flag, Limits, PeerLive, Torrent};
 use crate::wire::{self, encode_piece_header, Handshake, Message};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fmt;
 use std::io;
 use std::net::SocketAddr;
@@ -60,9 +60,10 @@ impl From<DiskError> for PeerError {
 
 #[derive(Debug, Clone)]
 pub struct PeerConfig {
-    /// Minimum outstanding block requests per peer (the starting depth).
+    /// Outstanding block requests per peer at the start. The queue then follows the peer's speed: about three seconds
+    /// of what it delivers.
     pub pipeline: usize,
-    /// Upper bound the adaptive depth may grow to (set equal to `pipeline` to disable adapting).
+    /// The most that queue may grow to (set it to `pipeline` to keep the queue fixed).
     pub pipeline_max: usize,
     /// Pieces being downloaded from one peer at the same time.
     pub active_pieces: usize,
@@ -138,6 +139,10 @@ impl Default for PeerConfig {
     }
 }
 
+/// How long the requests queued on one peer should take it to serve.
+const QUEUE_TIME: Duration = Duration::from_secs(3);
+/// The least an adapting queue shrinks to: a slow peer should not sit on more than this.
+const MIN_QUEUE: usize = 4;
 /// Upload requests accepted per received batch.
 const MAX_BATCH_REQUESTS: usize = 4096;
 /// Pieces a new peer may fetch from us while choked (BEP 6), and the most of theirs we remember.
@@ -199,7 +204,7 @@ struct Session<S: Storage + 'static> {
     got_bitfield: bool,
     told: Bitfield,
     cur: Vec<Progress>,
-    inflight: HashMap<(u32, u32), Instant>,
+    inflight: HashSet<(u32, u32)>,
     fails: u32,
     fast: bool,
     /// Pieces we let this peer fetch while choked, and how many such requests it has left.
@@ -216,9 +221,9 @@ struct Session<S: Storage + 'static> {
     reads: Vec<(u32, u32, u32)>,
     /// Blocks per piece (for sizing how many pieces must be active).
     bpp: usize,
-    /// Current target number of outstanding requests, adapted to this peer's link.
+    /// Current target number of outstanding requests, adapted to this peer's speed.
     depth: usize,
-    est: LinkEstimator,
+    meter: RateMeter,
     cleaned: bool,
     /// Peer speaks the extension protocol (BEP 10).
     ext: bool,
@@ -254,54 +259,52 @@ struct Session<S: Storage + 'static> {
     meta_served: usize,
 }
 
-/// Bandwidth-delay estimator in the spirit of BBR: windowed-max bandwidth x minimum RTT.
-struct LinkEstimator {
-    min_rtt: Duration,
-    rtt_epoch: Instant,
-    win_start: Instant,
-    win_bytes: u64,
-    bw_cur: f64,
-    bw_prev: f64,
-    bw_epoch: Instant,
+/// How fast one peer has been delivering, to size its request queue.
+///
+/// Speed alone decides it. A round trip timed while our own requests wait ahead includes that wait, so a queue sized
+/// by round trips asks for an ever longer one.
+struct RateMeter {
+    /// When the window being filled began, and the bytes in it. `None` until the first block.
+    window: Option<(Instant, u64)>,
+    /// The fastest window of the current second and of the one before.
+    best: [f64; 2],
+    second: Instant,
 }
 
-impl LinkEstimator {
-    fn new() -> Self {
-        let now = Instant::now();
-        LinkEstimator {
-            min_rtt: Duration::from_secs(1),
-            rtt_epoch: now,
-            win_start: now,
-            win_bytes: 0,
-            bw_cur: 0.0,
-            bw_prev: 0.0,
-            bw_epoch: now,
-        }
+impl RateMeter {
+    fn new(now: Instant) -> Self {
+        RateMeter { window: None, best: [0.0; 2], second: now }
     }
-    /// Feed one received block; returns the bandwidth-delay product in bytes once there is enough data.
-    fn sample(&mut self, sent: Instant, bytes: usize) -> Option<f64> {
-        let now = Instant::now();
-        let rtt = now.duration_since(sent);
-        if rtt < self.min_rtt || now.duration_since(self.rtt_epoch) > Duration::from_secs(10) {
-            self.min_rtt = rtt;
-            self.rtt_epoch = now;
-        }
-        self.win_bytes += bytes as u64;
-        let el = now.duration_since(self.win_start);
-        if el < self.min_rtt.max(Duration::from_millis(10)) {
+    /// Feed one received block; returns the speed in bytes per second when a window closes.
+    fn sample(&mut self, now: Instant, bytes: usize) -> Option<f64> {
+        let Some((since, sum)) = &mut self.window else {
+            self.window = Some((now, 0)); // the first block only starts the clock
+            return None;
+        };
+        *sum += bytes as u64;
+        let elapsed = now.duration_since(*since);
+        if elapsed < Duration::from_millis(100) {
             return None;
         }
-        let bw = self.win_bytes as f64 / el.as_secs_f64();
-        self.win_start = now;
-        self.win_bytes = 0;
-        if now.duration_since(self.bw_epoch) > Duration::from_secs(1) {
-            self.bw_prev = self.bw_cur; // rotate: forget samples older than ~2 s
-            self.bw_cur = 0.0;
-            self.bw_epoch = now;
+        let rate = *sum as f64 / elapsed.as_secs_f64();
+        (*since, *sum) = (now, 0);
+        // the best of a second or two, so that one quiet spell does not shrink the queue
+        if now.duration_since(self.second) > Duration::from_secs(1) {
+            self.best = [0.0, self.best[0]];
+            self.second = now;
         }
-        self.bw_cur = self.bw_cur.max(bw);
-        Some(self.bw_cur.max(self.bw_prev) * self.min_rtt.as_secs_f64())
+        self.best[0] = self.best[0].max(rate);
+        Some(self.best[0].max(self.best[1]))
     }
+}
+
+/// The request queue for a peer that delivers `rate` bytes per second: what it serves in [`QUEUE_TIME`].
+fn queue_for(rate: f64, cfg: &PeerConfig) -> usize {
+    if cfg.pipeline_max <= cfg.pipeline {
+        return cfg.pipeline; // not adapting
+    }
+    let want = (rate * QUEUE_TIME.as_secs_f64() / f64::from(BLOCK)).ceil() as usize;
+    want.clamp(cfg.pipeline.min(MIN_QUEUE), cfg.pipeline_max)
 }
 
 /// One socket read of at most `chunk` bytes appended to `buf`.
@@ -492,7 +495,7 @@ where
         got_bitfield: false,
         told: Bitfield::new(n),
         cur: Vec::new(),
-        inflight: HashMap::new(),
+        inflight: HashSet::new(),
         fails: 0,
         fast: hs.supports_fast(),
         granted: Vec::new(),
@@ -505,7 +508,7 @@ where
         reads: Vec::new(),
         bpp,
         depth,
-        est: LinkEstimator::new(),
+        meter: RateMeter::new(Instant::now()),
         cleaned: false,
         ext: hs.supports_extensions(),
         snubbed: false,
@@ -838,7 +841,7 @@ impl<S: Storage + 'static> Session<S> {
                 }
             }
             Message::RejectRequest { index, begin, .. } => {
-                if self.fast && self.inflight.remove(&(index, begin)).is_some() {
+                if self.fast && self.inflight.remove(&(index, begin)) {
                     self.give_up_piece(index);
                     self.refill(out);
                 }
@@ -913,19 +916,17 @@ impl<S: Storage + 'static> Session<S> {
                 self.reads.push((index, begin, length)); // served in one batch after this read
             }
             Message::Piece { index, begin, block } => {
-                let Some(sent) = self.inflight.remove(&(index, begin)) else {
+                if !self.inflight.remove(&(index, begin)) {
                     return Ok(()); // unsolicited or late (after choke): ignore
-                };
+                }
                 self.t.downloaded.fetch_add(block.len() as u64, std::sync::atomic::Ordering::Relaxed);
                 self.pstats.down.fetch_add(block.len() as u64, std::sync::atomic::Ordering::Relaxed);
                 self.last_block = Instant::now();
                 if self.snubbed {
                     self.set_snubbed(false); // it answered the probe
                 }
-                if let Some(bdp) = self.est.sample(sent, block.len()) {
-                    // headroom of 2x lets the window keep growing until the link, not the window, limits us
-                    let want = (bdp * 2.0 / f64::from(BLOCK)).ceil() as usize;
-                    self.depth = want.clamp(self.cfg.pipeline, self.cfg.pipeline_max.max(self.cfg.pipeline));
+                if let Some(rate) = self.meter.sample(self.last_block, block.len()) {
+                    self.depth = queue_for(rate, &self.cfg);
                 }
                 match self.t.disk.buffer_block(index, begin, block)? {
                     Buffered::Pending => {}
@@ -1093,7 +1094,7 @@ impl<S: Storage + 'static> Session<S> {
     /// The peer refused a block: hand the whole piece back so that somebody else fetches it.
     fn give_up_piece(&mut self, index: u32) {
         self.rejected.insert(index);
-        self.inflight.retain(|&(piece, _), _| piece != index);
+        self.inflight.retain(|&(piece, _)| piece != index);
         if let Some(at) = self.cur.iter().position(|p| p.piece == index) {
             self.cur.remove(at);
             release_piece(&self.t, &mut self.t.picker.lock().unwrap(), index);
@@ -1209,7 +1210,7 @@ impl<S: Storage + 'static> Session<S> {
             let length = BLOCK.min(p.plen - begin);
             p.next += 1;
             Message::Request { index: p.piece, begin, length }.encode_into(out);
-            self.inflight.insert((p.piece, begin), Instant::now());
+            self.inflight.insert((p.piece, begin));
         }
     }
 
@@ -1218,7 +1219,7 @@ impl<S: Storage + 'static> Session<S> {
     fn piece_finished(&mut self, index: u32, out: &mut Vec<u8>) {
         let Some(pos) = self.cur.iter().position(|p| p.piece == index) else { return };
         self.cur.remove(pos);
-        let waiting: Vec<(u32, u32)> = self.inflight.keys().filter(|k| k.0 == index).copied().collect();
+        let waiting: Vec<(u32, u32)> = self.inflight.iter().filter(|k| k.0 == index).copied().collect();
         for (i, begin) in waiting {
             let plen = self.t.disk.layout().piece_len(i as usize) as u32;
             Message::Cancel { index: i, begin, length: BLOCK.min(plen.saturating_sub(begin)) }.encode_into(out);
@@ -1238,7 +1239,7 @@ impl<S: Storage + 'static> Session<S> {
         let lost: Vec<u32> = self
             .cur
             .iter()
-            .filter(|p| p.next >= p.blocks && !inflight.keys().any(|k| k.0 == p.piece))
+            .filter(|p| p.next >= p.blocks && !inflight.iter().any(|k| k.0 == p.piece))
             .map(|p| p.piece)
             .collect();
         if lost.is_empty() {
@@ -1288,7 +1289,7 @@ impl<S: Storage + 'static> Session<S> {
     /// the others, and ask it for a single piece to see whether it comes back.
     fn snub(&mut self, out: &mut Vec<u8>) {
         self.set_snubbed(true);
-        let waiting: Vec<(u32, u32)> = self.inflight.keys().copied().collect();
+        let waiting: Vec<(u32, u32)> = self.inflight.iter().copied().collect();
         for (index, begin) in waiting {
             let plen = self.t.disk.layout().piece_len(index as usize) as u32;
             Message::Cancel { index, begin, length: BLOCK.min(plen.saturating_sub(begin)) }.encode_into(out);
@@ -1746,6 +1747,30 @@ mod tests {
         });
         let r = timeout(Duration::from_secs(10), r).await.expect("the peer was never blamed");
         assert!(matches!(r, Err(PeerError::TooManyHashFailures)), "{r:?}");
+    }
+
+    #[test]
+    fn the_request_queue_follows_the_peers_speed() {
+        let cfg = PeerConfig::default();
+        let mut now = Instant::now();
+        let mut meter = RateMeter::new(now);
+        let mut depth = cfg.pipeline;
+        // a block every `gap` microseconds, `count` times over
+        let mut deliver = |gap: u64, count: usize| {
+            for _ in 0..count {
+                now += Duration::from_micros(gap);
+                if let Some(rate) = meter.sample(now, BLOCK as usize) {
+                    depth = queue_for(rate, &cfg);
+                }
+            }
+            depth
+        };
+        assert_eq!(deliver(15_625, 640), 192, "1 MiB/s for ten seconds: three seconds of it");
+        assert_eq!(deliver(30_000_000, 1), 192, "a pause says nothing about the speed");
+        assert_eq!(deliver(1_000_000, 10), MIN_QUEUE, "a slow peer is left with little to sit on");
+        assert_eq!(deliver(100, 50_000), cfg.pipeline_max, "a fast one stops at the limit");
+        let fixed = PeerConfig { pipeline: 8, pipeline_max: 8, ..PeerConfig::default() };
+        assert_eq!(queue_for(1e9, &fixed), 8, "a fixed queue stays fixed");
     }
 
     #[tokio::test]
