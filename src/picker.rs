@@ -169,6 +169,8 @@ pub struct Picker {
     rng: u64,
     /// How many sessions are working on each pending piece (more than one only in endgame).
     holders: Vec<u8>,
+    /// Pieces with every block here, being hashed: not to be asked for again unless the hash fails.
+    checking: Bitfield,
     /// Pieces that are pending, wanted and not yet ours.
     npending: usize,
     /// Free pieces of which some blocks have arrived, the longest waiting first: picked before anything new.
@@ -206,6 +208,7 @@ impl Picker {
             missing: num_pieces,
             rng,
             holders: vec![0; num_pieces],
+            checking: Bitfield::new(num_pieces),
             npending: 0,
             partial: VecDeque::new(),
             sources: HashMap::new(),
@@ -448,6 +451,7 @@ impl Picker {
                 let h = self.holders[i];
                 if peer.get(i)
                     && self.pending.get(i)
+                    && !self.checking.get(i)
                     && (h as usize) < copies
                     && !skip(i)
                     && best.is_none_or(|(bh, _)| h < bh)
@@ -465,6 +469,19 @@ impl Picker {
         let (_, i) = best?;
         self.holders[i] += 1;
         Some(i)
+    }
+
+    /// All of a piece's blocks are here and its hash is being checked (`true`), or that check is over.
+    pub fn set_checking(&mut self, index: usize, on: bool) {
+        if index >= self.avail.len() {
+        } else if on {
+            self.checking.set(index);
+        } else {
+            self.checking.clear(index);
+        }
+    }
+    pub fn is_checking(&self, index: usize) -> bool {
+        index < self.avail.len() && self.checking.get(index)
     }
 
     /// Remember that a released piece has some of its blocks, so that it is the next to be finished.
@@ -550,6 +567,7 @@ impl Picker {
                 self.need.clear(index);
             }
             self.holders[index] = 0;
+            self.checking.clear(index);
             self.have.set(index);
             self.pending.clear(index);
             self.forget_data(index);
@@ -603,6 +621,18 @@ mod tests {
         assert_eq!(sorted, (0..200).collect::<Vec<_>>(), "still every piece exactly once");
         assert_ne!(a, b, "two clients must not request in lockstep");
         assert_ne!(a, (0..200).collect::<Vec<_>>(), "and not in index order");
+    }
+
+    #[test]
+    fn a_piece_being_hashed_is_not_joined_in_endgame() {
+        let mut p = Picker::new(1);
+        let all = Bitfield::full(1);
+        p.peer_joined(&all);
+        p.pick(&all).unwrap();
+        p.set_checking(0, true);
+        assert_eq!(p.endgame_pick(&all, |_| false, 3), None, "every block is here already");
+        p.set_checking(0, false); // the hash failed
+        assert_eq!(p.endgame_pick(&all, |_| false, 3), Some(0));
     }
 
     #[test]

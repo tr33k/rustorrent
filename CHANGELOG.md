@@ -67,6 +67,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); version
 - **Breaking:** a completed download now keeps seeding. `--no-seed` restores exiting on completion.
 
 ### Fixed
+- In endgame, a block could be asked for from more peers than `endgame_copies` while its piece was being hashed.
 - The queue of requests to a peer kept growing on a slow or busy link, to a minute or more of data, because the
   round-trip time it was sized by included the wait in that queue. It is now sized to about three seconds of the
   peer's speed.
